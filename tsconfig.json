@@ -1,0 +1,19 @@
+{
+    "compilerOptions": {
+        "strict": true,
+        "allowSyntheticDefaultImports": true,
+        "esModuleInterop": true,
+        "jsx": "react-jsx",
+        "module": "ESNext",
+        "moduleResolution": "bundler",
+        "rootDir": "src",
+        "outDir": "dist",
+        "target": "ES2022",
+        "lib": ["ES2022", "DOM", "DOM.Iterable"],
+        "skipLibCheck": true,
+        "noEmit": true,
+        "noUncheckedIndexedAccess": true
+    },
+    "exclude": ["node_modules"],
+    "include": ["src/**/*"]
+}

@@ -1,0 +1,12 @@
+.DS_Store
+dist/
+plans/
+node_modules/
+dist.zip
+coverage/
+.env
+.env.*
+!.env.example
+*.har
+*.pem
+*.key

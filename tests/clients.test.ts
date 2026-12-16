@@ -1,0 +1,336 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { validateConnection } from "../src/config";
+import { ApprovalProxyClient } from "../src/services/approval-proxy";
+import { WorkfrontClient } from "../src/services/workfront";
+
+const settings = validateConnection({
+    workfrontHost: "example.my.workfront.adobe.com",
+    workfrontToken: "Bearer test-workfront-token",
+    workfrontTokenType: "Bearer",
+    workfrontProxyUrl: "https://example.adobeioruntime.net/api/v1/web/project/workfront-proxy",
+    proxyUrl: "https://example.adobeioruntime.net/api/v1/web/project/approval-proxy",
+    invocationToken: "test-invocation-token",
+    imsOrgId: "test@AdobeOrg"
+});
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
+    status, headers: { "Content-Type": "application/json" }
+});
+afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); vi.useRealTimers(); });
+
+const proxyJson = (data: unknown) => json({ requestId: "request", data });
+const apiJson = (data: unknown) => json({ requestId: "request", upstreamStatus: 200, delivery: "inline", data });
+const file = new Blob(["image"], { type: "image/png" });
+const prepared = {
+    uploadId: "upload", fileName: "art.png", sizeBytes: file.size,
+    upload: {
+        url: "https://storage.example/staging?sig=test",
+        method: "PUT", protocol: "azure-block-blob-put",
+        headers: { "Content-Type": "image/png", "x-ms-blob-type": "BlockBlob" },
+        successStatuses: [201], expiresAt: "2099-01-01T00:00:00Z"
+    }
+};
+const dispatched = { uploadId: "upload", jobId: "job", state: "queued" };
+const completed = {
+    ...dispatched, state: "completed", fileName: "art.png", sizeBytes: file.size, handle: "temporary"
+};
+function uploadFetch() {
+    return vi.fn()
+        .mockResolvedValueOnce(proxyJson(prepared))
+        .mockResolvedValueOnce(new Response(null, { status: 201 }))
+        .mockResolvedValueOnce(proxyJson(dispatched))
+        .mockResolvedValueOnce(proxyJson(completed));
+}
+
+describe("integration clients", () => {
+    it("checks deletion proofs without forwarding Workfront credentials and rejects unrelated confirmations", async () => {
+        const receipts = [{ documentId: "document", documentVersionId: "version" }];
+        const fetch = vi.fn().mockResolvedValueOnce(proxyJson({
+            enabled: true, deleted: [{ ...receipts[0], reason: "version" }]
+        })).mockResolvedValueOnce(proxyJson({
+            enabled: true, deleted: [{ documentId: "other", documentVersionId: "version", reason: "document" }]
+        }));
+        vi.stubGlobal("fetch", fetch);
+        const client = new WorkfrontClient(settings);
+        expect((await client.getDeletionStatus(receipts)).deleted).toHaveLength(1);
+        expect(fetch.mock.calls[0]?.[1].headers).not.toHaveProperty("X-Workfront-Access-Token");
+        expect(JSON.parse(fetch.mock.calls[0]?.[1].body)).toEqual({ operation: "getDeletionStatus", receipts });
+        await expect(client.getDeletionStatus(receipts)).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+        fetch.mockResolvedValueOnce(proxyJson({ enabled: false, deleted: [] }));
+        await expect(client.getDeletionStatus(receipts)).resolves.toEqual({ enabled: false, deleted: [] });
+        fetch.mockResolvedValueOnce(proxyJson({ enabled: false, deleted: [{ ...receipts[0], reason: "document" }] }));
+        await expect(client.getDeletionStatus(receipts)).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+    });
+
+    it("uses the ESM-only project search with explicit auth and cancellation", async () => {
+        const fetch = vi.fn().mockResolvedValue(apiJson([{ ID: "project", name: "Art & design" }]));
+        vi.stubGlobal("fetch", fetch);
+        const controller = new AbortController();
+        const projects = await new WorkfrontClient({ ...settings, workfrontTokenType: "sessionID" })
+            .searchProjects("aRt &", controller.signal);
+        expect(projects).toEqual([{ ID: "project", name: "Art & design" }]);
+        expect(fetch.mock.calls[0]?.[0]).toBe(settings.workfrontProxyUrl);
+        expect(JSON.parse(fetch.mock.calls[0]?.[1].body)).toEqual({
+            operation: "searchEsmProjects", tokenType: "sessionID", query: "aRt &"
+        });
+        expect(fetch.mock.calls[0]?.[1].headers).toMatchObject({
+            Authorization: "Bearer test-invocation-token", "X-Workfront-Access-Token": "test-workfront-token"
+        });
+        controller.abort();
+        expect(fetch.mock.calls[0]?.[1].signal.aborted).toBe(true);
+    });
+
+    it("keeps connection verification independent of ESM project availability", async () => {
+        const fetch = vi.fn().mockResolvedValue(apiJson([]));
+        vi.stubGlobal("fetch", fetch);
+        await expect(new WorkfrontClient(settings).verifyConnection()).resolves.toBeUndefined();
+        expect(JSON.parse(fetch.mock.calls[0]?.[1].body)).toEqual({
+            operation: "apiRequest", tokenType: "Bearer", method: "GET", path: "PROJ/search",
+            query: { fields: "ID", $$LIMIT: 1, $$FIRST: 0 }
+        });
+    });
+
+    it("stages raw bytes without tokens, polls the worker, then creates DOCU and reads its version through the proxy", async () => {
+        const fetch = uploadFetch()
+            .mockResolvedValueOnce(apiJson({ ID: "document" }))
+            .mockResolvedValueOnce(apiJson({ ID: "document", currentVersionID: "version", name: "art.png" }));
+        vi.stubGlobal("fetch", fetch);
+        const onUpdate = vi.fn();
+        const document = await new WorkfrontClient(settings).uploadDocument("project", file, "art.png", {
+            submissionId: "submission", onUpdate
+        });
+        expect(document.currentVersionID).toBe("version");
+        expect(fetch.mock.calls.map(call => call[0])).toEqual([
+            settings.workfrontProxyUrl, prepared.upload.url, settings.workfrontProxyUrl,
+            settings.workfrontProxyUrl, settings.workfrontProxyUrl, settings.workfrontProxyUrl
+        ]);
+        expect(fetch.mock.calls[1]?.[1]).toMatchObject({
+            method: "PUT", body: file, credentials: "omit", redirect: "error", headers: prepared.upload.headers
+        });
+        expect(fetch.mock.calls[0]?.[1].headers).not.toHaveProperty("X-Workfront-Access-Token");
+        expect(fetch.mock.calls[3]?.[1].headers).not.toHaveProperty("X-Workfront-Access-Token");
+        expect(JSON.parse(fetch.mock.calls[0]?.[1].body)).toMatchObject({
+            operation: "prepareUpload", fileName: "art.png", sizeBytes: 5, contentType: "image/png", submissionId: "submission"
+        });
+        const finish = JSON.parse(fetch.mock.calls[2]?.[1].body);
+        expect(finish).toMatchObject({ operation: "finishUpload", tokenType: "Bearer", uploadId: "upload" });
+        expect(JSON.parse(fetch.mock.calls[4]?.[1].body)).toMatchObject({
+            operation: "apiRequest", method: "POST", path: "DOCU",
+            body: { updates: { docObjCode: "PROJ", objID: "project", handle: "temporary",
+                name: "art.png",
+                description: "Submitted from Adobe Express using Workfront Approvals. Submission ID: submission",
+                currentVersion: { version: "1", fileName: "art.png" } } }
+        });
+        expect(onUpdate).toHaveBeenLastCalledWith({
+            submissionId: "submission", transferId: finish.transferId, uploadId: "upload", jobId: "job"
+        });
+    });
+
+    it("marks an ambiguous document-creation failure for reconciliation without retrying", async () => {
+        const fetch = uploadFetch().mockRejectedValueOnce(new TypeError("network unavailable"));
+        vi.stubGlobal("fetch", fetch);
+        await expect(new WorkfrontClient(settings).uploadDocument("project", file, "art.png"))
+            .rejects.toMatchObject({ code: "UPLOAD_OUTCOME_UNKNOWN", reconciliationRequired: true });
+        expect(fetch).toHaveBeenCalledTimes(5);
+    });
+
+    it("uses the same generated submission ID in staging, updates and the document description", async () => {
+        const fetch = uploadFetch()
+            .mockResolvedValueOnce(apiJson({ ID: "document" }))
+            .mockResolvedValueOnce(apiJson({ ID: "document", currentVersionID: "version", name: "art.png" }));
+        vi.stubGlobal("fetch", fetch);
+        const onUpdate = vi.fn();
+        await new WorkfrontClient(settings).uploadDocument("project", file, "art.png", { onUpdate });
+        const submissionId = JSON.parse(fetch.mock.calls[0]?.[1].body).submissionId;
+        expect(submissionId).toMatch(/^[0-9a-f-]{36}$/);
+        expect(onUpdate).toHaveBeenLastCalledWith(expect.objectContaining({ submissionId }));
+        expect(JSON.parse(fetch.mock.calls[4]?.[1].body).body.updates).toMatchObject({
+            name: "art.png",
+            description: `Submitted from Adobe Express using Workfront Approvals. Submission ID: ${submissionId}`,
+            currentVersion: { version: "1", fileName: "art.png" }
+        });
+    });
+
+    it("allows document-creation confirmation past the ordinary client deadline without retrying", async () => {
+        vi.useFakeTimers();
+        vi.spyOn(AbortSignal, "timeout").mockImplementation(milliseconds => {
+            const controller = new AbortController();
+            setTimeout(() => controller.abort(), milliseconds);
+            return controller.signal;
+        });
+        const fetch = uploadFetch()
+            .mockImplementationOnce((_url, init: RequestInit) => new Promise((resolve, reject) => {
+                init.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+                setTimeout(() => resolve(apiJson({ ID: "document" })), 35_000);
+            }))
+            .mockResolvedValueOnce(apiJson({ ID: "document", currentVersionID: "version", name: "art.png" }));
+        vi.stubGlobal("fetch", fetch);
+        const running = new WorkfrontClient(settings).uploadDocument("project", file, "art.png");
+        await vi.advanceTimersByTimeAsync(35_000);
+        await expect(running).resolves.toMatchObject({ ID: "document", currentVersionID: "version" });
+        expect(fetch).toHaveBeenCalledTimes(6);
+        expect(fetch.mock.calls.filter(call => {
+            if (call[1]?.method !== "POST") return false;
+            const body = JSON.parse(call[1].body);
+            return body.operation === "apiRequest" && body.method === "POST" && body.path === "DOCU";
+        })).toHaveLength(1);
+    });
+
+    it("preserves the known document ID if version lookup fails after attachment", async () => {
+        const fetch = uploadFetch()
+            .mockResolvedValueOnce(apiJson({ ID: "document" }))
+            .mockRejectedValueOnce(new TypeError("network unavailable"));
+        vi.stubGlobal("fetch", fetch);
+        await expect(new WorkfrontClient(settings).uploadDocument("project", file, "art.png"))
+            .rejects.toMatchObject({
+                code: "DOCUMENT_VERSION_UNAVAILABLE", reconciliationRequired: true,
+                message: expect.stringContaining("Document document was attached")
+            });
+        expect(fetch).toHaveBeenCalledTimes(6);
+    });
+
+    it("validates the separate Workfront proxy URL before accepting connection details", () => {
+        expect(() => validateConnection({ ...settings, workfrontProxyUrl: "http://example.test/action" })).toThrow("HTTPS");
+        expect(() => validateConnection({ ...settings, workfrontProxyUrl: "https://example.test/action?token=value" })).toThrow("query");
+    });
+
+    it("does not dispatch or create a document when storage upload fails", async () => {
+        const fetch = vi.fn().mockResolvedValueOnce(proxyJson(prepared))
+            .mockResolvedValueOnce(new Response(null, { status: 403 }));
+        vi.stubGlobal("fetch", fetch);
+        await expect(new WorkfrontClient(settings).uploadDocument("project", file, "art.png"))
+            .rejects.toMatchObject({ code: "STORAGE_UPLOAD_FAILED", reconciliationRequired: false });
+        expect(fetch).toHaveBeenCalledTimes(2);
+    });
+
+    it("rejects a capability containing extra credential headers before sending bytes", async () => {
+        const fetch = vi.fn().mockResolvedValueOnce(proxyJson({
+            ...prepared, upload: { ...prepared.upload, headers: { ...prepared.upload.headers, Authorization: "unexpected" } }
+        }));
+        vi.stubGlobal("fetch", fetch);
+        await expect(new WorkfrontClient(settings).uploadDocument("project", file, "art.png"))
+            .rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+        expect(fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it("stops an unconfirmed dispatch without repeating finishUpload", async () => {
+        const fetch = vi.fn().mockResolvedValueOnce(proxyJson(prepared))
+            .mockResolvedValueOnce(new Response(null, { status: 201 }))
+            .mockRejectedValueOnce(new TypeError("network unavailable"));
+        vi.stubGlobal("fetch", fetch);
+        const onUpdate = vi.fn();
+        await expect(new WorkfrontClient(settings).uploadDocument("project", file, "art.png", { onUpdate }))
+            .rejects.toMatchObject({ code: "UPLOAD_OUTCOME_UNKNOWN", reconciliationRequired: true });
+        expect(onUpdate).toHaveBeenLastCalledWith(expect.objectContaining({ uploadId: "upload" }));
+        expect(fetch).toHaveBeenCalledTimes(3);
+    });
+
+    it("reconciles an uncertain dispatch using its jobId without redispatching", async () => {
+        const fetch = vi.fn().mockResolvedValueOnce(proxyJson(prepared))
+            .mockResolvedValueOnce(new Response(null, { status: 201 }))
+            .mockResolvedValueOnce(json({ requestId: "dispatch-request", error: {
+                code: "UPLOAD_DISPATCH_UNKNOWN", message: "Poll this job.", jobId: "job", reconciliationRequired: true
+            } }, 502))
+            .mockResolvedValueOnce(proxyJson(completed))
+            .mockResolvedValueOnce(apiJson({ ID: "document" }))
+            .mockResolvedValueOnce(apiJson({ ID: "document", currentVersionID: "version", name: "art.png" }));
+        vi.stubGlobal("fetch", fetch);
+        await expect(new WorkfrontClient(settings).uploadDocument("project", file, "art.png")).resolves.toMatchObject({ ID: "document" });
+        expect(JSON.parse(fetch.mock.calls[3]?.[1].body)).toEqual({ operation: "getUploadStatus", jobId: "job" });
+        expect(fetch).toHaveBeenCalledTimes(6);
+    });
+
+    it("polls queued jobs and refuses mismatched completed-file identities", async () => {
+        vi.useFakeTimers();
+        const fetch = vi.fn().mockResolvedValueOnce(proxyJson(prepared))
+            .mockResolvedValueOnce(new Response(null, { status: 201 }))
+            .mockResolvedValueOnce(proxyJson(dispatched))
+            .mockResolvedValueOnce(proxyJson({ ...completed, state: "uploading" }))
+            .mockResolvedValueOnce(proxyJson({ ...completed, uploadId: "other-upload" }));
+        vi.stubGlobal("fetch", fetch);
+        const result = new WorkfrontClient(settings).uploadDocument("project", file, "art.png").catch(error => error);
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(await result).toMatchObject({ code: "INVALID_RESPONSE", reconciliationRequired: true, jobId: "job" });
+        expect(fetch).toHaveBeenCalledTimes(5);
+    });
+
+    it("retains uncertain worker errors without creating a document", async () => {
+        const fetch = vi.fn().mockResolvedValueOnce(proxyJson(prepared))
+            .mockResolvedValueOnce(new Response(null, { status: 201 }))
+            .mockResolvedValueOnce(proxyJson(dispatched))
+            .mockResolvedValueOnce(proxyJson({ ...completed, state: "outcomeUnknown",
+                error: { code: "TRANSFER_UNKNOWN", message: "Check the job.", reconciliationRequired: true } }));
+        vi.stubGlobal("fetch", fetch);
+        await expect(new WorkfrontClient(settings).uploadDocument("project", file, "art.png"))
+            .rejects.toMatchObject({ code: "TRANSFER_UNKNOWN", reconciliationRequired: true, jobId: "job" });
+        expect(fetch).toHaveBeenCalledTimes(4);
+    });
+
+    it("treats loss of polling authorization as an unknown transfer, not a safe reupload", async () => {
+        const fetch = vi.fn().mockResolvedValueOnce(proxyJson(prepared))
+            .mockResolvedValueOnce(new Response(null, { status: 201 }))
+            .mockResolvedValueOnce(proxyJson(dispatched))
+            .mockResolvedValueOnce(json({ requestId: "status-request", error: {
+                code: "INVOCATION_AUTH_FAILED", message: "Expired token."
+            } }, 401));
+        vi.stubGlobal("fetch", fetch);
+        await expect(new WorkfrontClient(settings).uploadDocument("project", file, "art.png"))
+            .rejects.toMatchObject({ code: "UPLOAD_STATUS_UNCONFIRMED", reconciliationRequired: true, requestId: "status-request" });
+        expect(fetch).toHaveBeenCalledTimes(4);
+    });
+
+    it("bounds status polling to twelve minutes without restarting the transfer", async () => {
+        vi.useFakeTimers();
+        const fetch = vi.fn().mockResolvedValueOnce(proxyJson(prepared))
+            .mockResolvedValueOnce(new Response(null, { status: 201 }))
+            .mockResolvedValueOnce(proxyJson(dispatched))
+            .mockImplementation(async () => proxyJson({ ...completed, state: "queued" }));
+        vi.stubGlobal("fetch", fetch);
+        const result = new WorkfrontClient(settings).uploadDocument("project", file, "art.png").catch(error => error);
+        await vi.advanceTimersByTimeAsync(12 * 60_000);
+        expect(await result).toMatchObject({ code: "UPLOAD_STATUS_UNCONFIRMED", reconciliationRequired: true, jobId: "job" });
+        expect(fetch).toHaveBeenCalledTimes(363);
+        expect(fetch.mock.calls.slice(3).every(call => JSON.parse(call[1].body).operation === "getUploadStatus")).toBe(true);
+    });
+
+    it("keeps invocation auth separate from Workfront auth and preserves partial approval state", async () => {
+        const fetch = vi.fn().mockResolvedValue(json({ requestId: "request", data: {
+            documentVersionId: "version", approvalExists: false, isApprovalActive: true,
+            isEsmAsset: true, frameSyncStatus: null
+        } }));
+        vi.stubGlobal("fetch", fetch);
+        const context = await new ApprovalProxyClient(settings).getApproval("version");
+        expect(context.frameSyncStatus).toBeNull();
+        expect(fetch.mock.calls[0]?.[1].headers).toMatchObject({
+            Authorization: "Bearer test-invocation-token",
+            "X-Workfront-Access-Token": "test-workfront-token"
+        });
+        expect(fetch.mock.calls[0]?.[1].credentials).toBe("omit");
+    });
+
+    it("does not retry or report success for a timed-out approval write", async () => {
+        const fetch = vi.fn().mockRejectedValue(new TypeError("timeout"));
+        vi.stubGlobal("fetch", fetch);
+        await expect(new ApprovalProxyClient(settings).createApproval({
+            operation: "createApproval", documentVersionId: "version", templateId: "template",
+            submissionId: "submission", paths: []
+        })).rejects.toMatchObject({ code: "APPROVAL_OUTCOME_UNKNOWN", reconciliationRequired: true });
+        expect(fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it("rejects inconsistent proxy success envelopes", async () => {
+        vi.stubGlobal("fetch", vi.fn().mockResolvedValue(json({ requestId: "request", data: {
+            documentVersionId: "other-version", approvalExists: true, isApprovalActive: true,
+            isEsmAsset: true, frameSyncStatus: true
+        } })));
+        await expect(new ApprovalProxyClient(settings).getApproval("version"))
+            .rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+    });
+
+    it("rejects a template response for a different selection", async () => {
+        vi.stubGlobal("fetch", vi.fn().mockResolvedValue(json({ requestId: "request", data: {
+            template: { templateId: "different-template", name: "Other template" }
+        } })));
+        await expect(new ApprovalProxyClient(settings).getTemplate("selected-template"))
+            .rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+    });
+});
