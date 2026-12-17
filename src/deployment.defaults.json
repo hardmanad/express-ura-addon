@@ -1,0 +1,9 @@
+{
+    "serviceMode": "singleTenant",
+    "proxyBaseUrl": "https://27200-expressuraproxy-stage.adobeioruntime.net/api/v1/web/expressuraproxy",
+    "spaClientId": "c0a9ff877a784c63a6846f7679583b77",
+    "webClientId": "1d8eef8a31ba46d6ae11d4971bb4b1cc",
+    "imsOrgId": "33C1401053CF76370A490D4C@AdobeOrg",
+    "workfrontHost": "bilbroug.my.workfront.adobe.com",
+    "sessionStorageKey": "workfront.oauthSession.v1"
+}

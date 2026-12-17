@@ -5,6 +5,17 @@ declare module "https://express.adobe.com/static/add-on-sdk/sdk.js" {
 
 declare module "*.css";
 
+declare const __ADDON_DEVTOOLS__: boolean;
+declare const __ADDON_DEPLOYMENT__: {
+    serviceMode: "singleTenant" | "multiTenant";
+    proxyBaseUrl: string;
+    spaClientId: string;
+    webClientId: string;
+    imsOrgId: string;
+    workfrontHost: string;
+    sessionStorageKey: string;
+};
+
 declare module "add-on-sdk-document-sandbox" {
     export { default } from "@adobe/ccweb-add-on-sdk-types/add-on-sdk-document-sandbox";
 }

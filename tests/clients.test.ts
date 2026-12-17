@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { validateConnection } from "../src/config";
 import { ApprovalProxyClient } from "../src/services/approval-proxy";
 import { WorkfrontClient } from "../src/services/workfront";
+import { VersioningClient } from "../src/services/versioning";
 
 const settings = validateConnection({
     workfrontHost: "example.my.workfront.adobe.com",
@@ -42,6 +43,128 @@ function uploadFetch() {
 }
 
 describe("integration clients", () => {
+    const tenantSettings = { ...settings, tenantConnection: {
+        tenantId: "tenant-synthetic-aaaaaaaa", connectionId: "connection-synthetic-aaaaaaaa"
+    } };
+    const tenantContext = {
+        ...tenantSettings.tenantConnection, imsOrgId: "000000000000000000000001@AdobeOrg",
+        workfrontHost: settings.workfrontHost,
+        submission: { allowed: true, policy: "experimental-registration-v1", registrationCheckedAt: { DOCU: 1, DOCV: 1 } },
+        upload: { maxBytes: 5, contentTypes: ["image/png"] }
+    };
+
+    it("returns historical tenant deletion evidence only for exact requested identities and never accepts automatic cleanup", async () => {
+        const refs = [{
+            submissionId: "550e8400-e29b-41d4-a716-446655440000",
+            documentId: "d".repeat(32), documentVersionId: "e".repeat(32)
+        }];
+        const data = {
+            ...tenantSettings.tenantConnection, imsOrgId: tenantContext.imsOrgId, workfrontHost: settings.workfrontHost,
+            automaticCleanup: false, restorationStatus: "unverified",
+            evidence: [{ ...refs[0], reason: "document", eventTime: { epochSecond: 1700000000, nano: 1 } }]
+        };
+        const fetch = vi.fn().mockResolvedValueOnce(proxyJson(data));
+        vi.stubGlobal("fetch", fetch);
+        const client = new WorkfrontClient({ ...tenantSettings, imsOrgId: tenantContext.imsOrgId });
+        expect(await client.getTenantDeletionEvidence(refs)).toEqual(data);
+        expect(JSON.parse(fetch.mock.calls[0]?.[1].body)).toEqual({ operation: "getTenantDeletionEvidence", receipts: refs });
+        expect(fetch.mock.calls[0]?.[1].headers).not.toHaveProperty("X-Workfront-Access-Token");
+        for (const changes of [
+            { automaticCleanup: true }, { restorationStatus: "verified" },
+            { connectionId: "connection-other-aaaaaaaa" },
+            { imsOrgId: "000000000000000000000002@AdobeOrg" },
+            { evidence: [{ ...data.evidence[0], documentVersionId: "f".repeat(32) }] },
+            { evidence: [{ ...data.evidence[0], submissionId: "550e8400-e29b-41d4-a716-446655440001" }] }
+        ]) {
+            fetch.mockResolvedValueOnce(proxyJson({ ...data, ...changes }));
+            await expect(client.getTenantDeletionEvidence(refs)).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+        }
+        expect(fetch).toHaveBeenCalledTimes(7);
+    });
+
+    it("validates fresh submission capabilities against the exact connection, host and organization without secondary credentials", async () => {
+        const selected = { ...tenantSettings, imsOrgId: tenantContext.imsOrgId };
+        const fetch = vi.fn().mockResolvedValueOnce(proxyJson(tenantContext));
+        vi.stubGlobal("fetch", fetch);
+        const client = new WorkfrontClient(selected);
+        expect(await client.getTenantSubmissionContext()).toEqual(tenantContext);
+        expect(JSON.parse(fetch.mock.calls[0]?.[1].body)).toEqual({ operation: "getTenantSubmissionContext" });
+        expect(fetch.mock.calls[0]?.[1].headers).not.toHaveProperty("X-Workfront-Access-Token");
+        for (const changes of [
+            { tenantId: "tenant-other-aaaaaaaa" }, { connectionId: "connection-other-aaaaaaaa" },
+            { imsOrgId: "000000000000000000000002@AdobeOrg" }, { workfrontHost: "other.my.workfront.com" },
+            { submission: { ...tenantContext.submission, allowed: false } },
+            { upload: { maxBytes: 0, contentTypes: ["image/png"] } }, { access_token: "must-not-appear" }
+        ]) {
+            fetch.mockResolvedValueOnce(proxyJson({ ...tenantContext, ...changes }));
+            await expect(client.getTenantSubmissionContext()).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+        }
+    });
+
+    it("attaches tenant uploads through the narrow operation only and never sends handles or generic DOCU writes", async () => {
+        const document = { ID: "d".repeat(32), currentVersionID: "e".repeat(32) };
+        const fetch = uploadFetch().mockResolvedValueOnce(proxyJson(document));
+        vi.stubGlobal("fetch", fetch);
+        await expect(new WorkfrontClient(tenantSettings).uploadDocument("project", file, "art.png"))
+            .resolves.toEqual({ ...document, name: "art.png" });
+        expect(fetch).toHaveBeenCalledTimes(5);
+        expect(JSON.parse(fetch.mock.calls[4]?.[1].body)).toEqual({
+            operation: "attachTenantDocument", uploadId: "upload", projectId: "project"
+        });
+        expect(fetch.mock.calls[4]?.[1].headers).toHaveProperty("X-Workfront-Access-Token", "test-workfront-token");
+    });
+
+    it("preserves uncertain tenant attachments without replay, fallback or fabricated version IDs", async () => {
+        for (const response of [
+            () => Promise.reject(new TypeError("Connection lost")),
+            () => Promise.resolve(proxyJson({ ID: "d".repeat(32), currentVersionID: "invalid" }))
+        ]) {
+            const fetch = uploadFetch().mockImplementationOnce(response);
+            vi.stubGlobal("fetch", fetch);
+            await expect(new WorkfrontClient(tenantSettings).uploadDocument("project", file, "art.png"))
+                .rejects.toMatchObject({ code: "TENANT_ATTACHMENT_UNCONFIRMED", reconciliationRequired: true });
+            expect(fetch).toHaveBeenCalledTimes(5);
+        }
+    });
+
+    it("attaches tenant versions through scoped version operations without exposing a handle or generic REST mutation", async () => {
+        const document = { ID: "d".repeat(32), currentVersionID: "f".repeat(32), name: "art.png" };
+        const binding = { ...tenantSettings.tenantConnection, imsOrgId: settings.imsOrgId, workfrontHost: settings.workfrontHost };
+        const fetch = uploadFetch().mockResolvedValueOnce(proxyJson({ ...binding, result: document }));
+        vi.stubGlobal("fetch", fetch);
+        await expect(new WorkfrontClient(tenantSettings).uploadDocument("project", file, "art.png", {
+            operationId: "operation", submissionId: "operation", target: { documentId: document.ID, documentVersionId: "e".repeat(32) }
+        })).resolves.toEqual(document);
+        expect(JSON.parse(fetch.mock.calls[4]?.[1].body)).toEqual({
+            operation: "attachVersion", operationId: "operation", submissionId: "operation", projectId: "project",
+            fileName: "art.png", uploadId: "upload", jobId: "job", documentId: document.ID,
+            expectedVersionId: "e".repeat(32), tokenType: "Bearer"
+        });
+        expect(fetch).toHaveBeenCalledTimes(5);
+        expect(fetch.mock.calls[4]?.[1].body).not.toContain("temporary");
+    });
+
+    it("checks version-response customer binding and never falls back to an unscoped result", async () => {
+        const result = {
+            documentId: "document", documentVersionId: "version", name: "Art", projectId: "project", version: "1",
+            approvalExists: false, pending: false, canRecall: false, canAddVersion: true
+        };
+        const binding = { ...tenantSettings.tenantConnection, imsOrgId: settings.imsOrgId, workfrontHost: settings.workfrontHost };
+        const fetch = vi.fn().mockResolvedValueOnce(proxyJson({ ...binding, result }));
+        vi.stubGlobal("fetch", fetch);
+        const client = new VersioningClient(tenantSettings);
+        expect(await client.context("document")).toEqual(result);
+        for (const changes of [
+            { tenantId: "another" }, { connectionId: "another" }, { imsOrgId: "another" },
+            { workfrontHost: "another.workfront.com" }, { result: { ...result, documentId: "another" } }
+        ]) {
+            fetch.mockResolvedValueOnce(proxyJson({ ...binding, result, ...changes }));
+            await expect(client.context("document")).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+        }
+        fetch.mockResolvedValueOnce(proxyJson(result));
+        await expect(client.context("document")).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+    });
+
     it("checks deletion proofs without forwarding Workfront credentials and rejects unrelated confirmations", async () => {
         const receipts = [{ documentId: "document", documentVersionId: "version" }];
         const fetch = vi.fn().mockResolvedValueOnce(proxyJson({

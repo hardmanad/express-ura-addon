@@ -1,12 +1,28 @@
 const path = require("path");
+const fs = require("node:fs");
+const { parseEnv } = require("node:util");
+const { readDeployment } = require("./deployment.config");
+const { DefinePlugin } = require("webpack");
 const HtmlWebpackPlugin = require("html-webpack-plugin");
 const CopyWebpackPlugin = require("copy-webpack-plugin");
 
 const isEnvProduction = process.env.NODE_ENV !== "development";
+const environmentFile = path.join(__dirname, ".env");
+const fileEnvironment = fs.existsSync(environmentFile) ? parseEnv(fs.readFileSync(environmentFile, "utf8")) : {};
+const environment = {
+    ...fileEnvironment,
+    ...process.env
+};
+const deployment = readDeployment(fileEnvironment, process.env);
+const developerTools = environment.EXPRESS_ADDON_DEVTOOLS ?? "true";
+if (!["true", "false"].includes(developerTools)) {
+    throw new Error("EXPRESS_ADDON_DEVTOOLS must be true or false.");
+}
+const developerToolsEnabled = developerTools === "true";
 
 module.exports = {
     mode: isEnvProduction ? "production" : "development",
-    devtool: isEnvProduction ? "source-map" : "eval-source-map",
+    devtool: developerToolsEnabled ? (isEnvProduction ? "source-map" : "eval-source-map") : false,
     entry: { index: "./src/index.tsx", sandbox: "./src/sandbox.ts" },
     experiments: {
         outputModule: true
@@ -21,13 +37,15 @@ module.exports = {
     externalsPresets: { web: true },
     externals: { "add-on-sdk-document-sandbox": "add-on-sdk-document-sandbox", "express-document-sdk": "express-document-sdk" },
     plugins: [
+        new DefinePlugin({ __ADDON_DEVTOOLS__: JSON.stringify(developerToolsEnabled) }),
+        new DefinePlugin({ __ADDON_DEPLOYMENT__: JSON.stringify(deployment) }),
         new HtmlWebpackPlugin({
             template: "src/index.html",
             scriptLoading: "module",
             chunks: ["index"]
         }),
         new CopyWebpackPlugin({
-            patterns: [{ from: "src/*.json", to: "[name][ext]" }]
+            patterns: [{ from: "src/manifest.json", to: "manifest.json" }]
         })
     ],
     module: {

@@ -6,14 +6,18 @@ import { authorizeCode, connectionFromToken, tokenSchema } from "./oauth";
 import { IntegrationError, requestJson } from "./http";
 import { WorkfrontClient } from "./workfront";
 
-export async function connectToWorkfront(oauth: Pick<AddOnSDKAPI["app"]["oauth"], "authorize">): Promise<ConnectionSettings> {
+export async function authenticatePanel(oauth: Pick<AddOnSDKAPI["app"]["oauth"], "authorize">): Promise<z.infer<typeof tokenSchema>> {
     const authorization = await authorizeCode(oauth);
     const { data: token } = await requestJson(DEFAULT_OAUTH_EXCHANGE_URL, {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
         body: JSON.stringify(authorization)
     }, z.object({ requestId: z.string().min(1), data: tokenSchema }));
-    const settings = connectionFromToken(token);
+    return token;
+}
+
+export async function connectToWorkfront(oauth: Pick<AddOnSDKAPI["app"]["oauth"], "authorize">): Promise<ConnectionSettings> {
+    const settings = connectionFromToken(await authenticatePanel(oauth));
     await verifyOAuthConnection(settings);
     return settings;
 }

@@ -25,6 +25,27 @@ function documentService(hasMotion: boolean) {
 }
 
 describe("export formats", () => {
+    it("rejects a service-unsupported format before invoking Express export", async () => {
+        const { service, createRenditions } = documentService(false);
+        await expect(service.exportFiles("pdf", "entireDocument", undefined, {
+            maxBytes: 10, contentTypes: ["image/png"]
+        })).rejects.toThrow("not supported by the upload service");
+        expect(createRenditions).not.toHaveBeenCalled();
+    });
+
+    it("accepts the exact service byte limit and rejects an oversized or incompatible rendition before returning uploadable files", async () => {
+        const { service, createRenditions } = documentService(false);
+        const limits = { maxBytes: 5, contentTypes: ["image/png"] };
+        createRenditions.mockResolvedValueOnce([{ blob: new Blob(["12345"], { type: "image/png" }) }]);
+        expect(await service.exportFiles("png", "entireDocument", undefined, limits)).toHaveLength(1);
+        for (const blob of [
+            new Blob(["123456"], { type: "image/png" }), new Blob(["1"], { type: "text/plain" })
+        ]) {
+            createRenditions.mockResolvedValueOnce([{ blob: new Blob(["ok"], { type: "image/png" }) }, { blob }]);
+            await expect(service.exportFiles("png", "entireDocument", undefined, limits)).rejects.toThrow("No file was uploaded");
+        }
+    });
+
     it("restricts temporal content to MP4 and keeps static formats unchanged", () => {
         expect(availableFormats(false, false, "currentPage")).toEqual(["png", "jpg", "pdf"]);
         expect(availableFormats(true, false, "currentPage")).toEqual(["mp4"]);

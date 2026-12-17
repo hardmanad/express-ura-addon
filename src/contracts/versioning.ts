@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { ExportFormat, ExportScope } from "../services/express";
+import type { SubmissionReceipt } from "./receipts";
 
 const id = z.string().min(1).max(256);
 export const versionContextSchema = z.object({
@@ -32,7 +33,9 @@ export const submissionGroupSchema = z.object({
     }).optional()
 });
 export type SubmissionGroup = z.infer<typeof submissionGroupSchema>;
-export interface GroupReference { id: string; workfrontHost: string }
+export interface GroupReference {
+    id: string; workfrontHost: string; tenantConnection?: SubmissionReceipt["tenantConnection"];
+}
 export interface GroupReferenceApi {
     readGroupReferences(): { rootId: string; raw: string | undefined };
     rememberGroup(sourceDocumentId: string, rootId: string, reference: GroupReference): void;
@@ -42,12 +45,23 @@ export const GROUPS_KEY = "workfrontVersionGroups.v1";
 export function parseGroupReferences(raw: string | undefined, sourceDocumentId: string): GroupReference[] {
     if (raw === undefined) return [];
     const saved = z.object({
+        version: z.literal(2).optional(),
         sourceDocumentId: id,
         groups: z.array(z.object({
-            id, workfrontHost: z.string().regex(/^[a-z0-9-]+(?:\.my)?\.workfront(?:\.adobe)?\.com$/)
+            id, workfrontHost: z.string().regex(/^[a-z0-9-]+(?:\.my)?\.workfront(?:\.adobe)?\.com$/),
+            tenantConnection: z.object({
+                tenantId: z.string().regex(/^[A-Za-z0-9_-]{16,128}$/),
+                connectionId: z.string().regex(/^[A-Za-z0-9_-]{16,128}$/)
+            }).strict().optional()
         }).strict()).max(20)
     }).strict().parse(JSON.parse(raw));
+    if (saved.version !== 2 && saved.groups.some(group => group.tenantConnection)) {
+        throw new Error("The document's saved group associations are unsupported. Saved links were kept.");
+    }
     return saved.sourceDocumentId === sourceDocumentId ? saved.groups : [];
+}
+export function serializeGroupReferences(sourceDocumentId: string, groups: GroupReference[]): string {
+    return JSON.stringify({ ...(groups.some(group => group.tenantConnection) ? { version: 2 } : {}), sourceDocumentId, groups });
 }
 export function isPageExport(format: ExportFormat): boolean {
     return format === "png" || format === "jpg";

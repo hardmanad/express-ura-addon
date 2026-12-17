@@ -4,39 +4,50 @@ import "@spectrum-web-components/theme/express/theme-dark.js";
 import { Button } from "@swc-react/button";
 import { ProgressCircle } from "@swc-react/progress-circle";
 import { Theme } from "@swc-react/theme";
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { AddOnSDKAPI } from "@adobe/ccweb-add-on-sdk-types/iframe-ui";
 import { AppEvent } from "https://express.adobe.com/static/add-on-sdk/sdk.js";
-import type { ConnectionSettings as Settings } from "../config";
+import { DEVELOPER_TOOLS_ENABLED, SERVICE_MODE, type ConnectionSettings as Settings } from "../config";
 import type { ApprovalTemplate, TemplateSummary } from "../contracts/approvals";
 import { ApprovalProxyClient } from "../services/approval-proxy";
-import { ExpressService, type ExportFormat, type ExportScope } from "../services/express";
+import { ExpressService, EXPORT_CONTENT_TYPES, type ExportFormat, type ExportScope } from "../services/express";
 import { errorMessage } from "../services/http";
 import { WorkfrontClient, type Project } from "../services/workfront";
 import { DocumentReceipts, VersionGroups } from "../services/receipts";
 import { buildApprovalPaths } from "../workflows/approval-paths";
 import { continueApproval, submitFiles, type SubmissionItem } from "../workflows/submit";
-import ConnectionSettings from "./ConnectionSettings";
+import ConnectionSettings, { ConnectedWorkfront } from "./ConnectionSettings";
 import ProjectSearch from "./ProjectSearch";
 import SubmissionResults from "./SubmissionResults";
-import DocumentSubmissions from "./DocumentSubmissions";
 import type { PreparationPhase } from "./SubmissionChecklist";
-import { disconnectRememberedSession, ensureSessionAccess, restoreRememberedSession } from "../services/session";
+import { disconnectRememberedSession, disconnectRememberedTenantSession, ensureSessionAccess,
+    restoreRememberedSession, rememberedTenantHost, restoreRememberedTenantSession, startRememberedTenantSession } from "../services/session";
 import SubmissionVersions from "./SubmissionVersions";
 import { isPageExport, type SubmissionGroup } from "../contracts/versioning";
 import { VersioningClient } from "../services/versioning";
 import { planVersionUpdate, submitVersionGroup } from "../workflows/versioning";
 import "./App.css";
 import LoadingIndicator from "./LoadingIndicator";
+import SubscriptionHealth from "./SubscriptionHealth";
+import type { TenantSubscriptionStatus } from "../contracts/tenancy";
+import OrganizationDisabled from "./OrganizationDisabled";
+import { isOrganizationDisabled, onOrganizationDisabled, reportDisabledOrganization } from "../services/tenant-access";
+import { forgetTenantBrowserReference } from "../services/session";
 
-function ApprovalForm({ settings, sdk, onDisconnect, onReceiptSaved, disconnecting, onSubmittingChange, hasSubmissions }: {
+const legacyDeveloperTools = DEVELOPER_TOOLS_ENABLED && SERVICE_MODE === "singleTenant";
+
+function ApprovalForm({ settings, sdk, onReconnect, onSessionExpiredChange, onReceiptSaved, disconnecting, onSubmittingChange, hasSubmissions, uploadsAllowed, healthRevision, interactionDisabled }: {
     settings: Settings;
     sdk: AddOnSDKAPI;
-    onDisconnect: () => void;
+    onReconnect: (settings: Settings) => void;
+    onSessionExpiredChange: (expired: boolean) => void;
     onReceiptSaved: () => void;
     disconnecting: boolean;
     onSubmittingChange: (submitting: boolean) => void;
     hasSubmissions: boolean;
+    uploadsAllowed: boolean;
+    healthRevision: number;
+    interactionDisabled: boolean;
 }) {
     const workfront = useMemo(() => new WorkfrontClient(settings), [settings]);
     const approvals = useMemo(() => new ApprovalProxyClient(settings), [settings]);
@@ -60,6 +71,49 @@ function ApprovalForm({ settings, sdk, onDisconnect, onReceiptSaved, disconnecti
     const [sessionExpired, setSessionExpired] = useState(false);
     const [sessionError, setSessionError] = useState("");
     const [newSubmissionOpen, setNewSubmissionOpen] = useState(false);
+    const [tenantContext, setTenantContext] = useState<Awaited<ReturnType<WorkfrontClient["getTenantSubmissionContext"]>>>();
+    const [tenantError, setTenantError] = useState("");
+    const formats = description?.formats.filter(value => !settings.tenantConnection ||
+        tenantContext?.upload.contentTypes.includes(EXPORT_CONTENT_TYPES[value]!)) ?? [];
+
+    useEffect(() => { onSessionExpiredChange(sessionExpired); }, [sessionExpired, onSessionExpiredChange]);
+
+    async function signInAgain() {
+        if (submissionLock.current || busy || disconnecting || interactionDisabled || !settings.tenantConnection) return;
+        submissionLock.current = true;
+        setBusy(true);
+        onSubmittingChange(true);
+        try {
+            const renewed = await startRememberedTenantSession(sdk.app.oauth, sdk.instance.clientStorage, settings.workfrontHost);
+            onReconnect(renewed);
+            setSessionExpired(false);
+            setSessionError("");
+        } catch (error) {
+            reportDisabledOrganization(error, settings);
+            setSessionError(errorMessage(error));
+        } finally {
+            submissionLock.current = false;
+            setBusy(false);
+            onSubmittingChange(false);
+        }
+    }
+
+    useEffect(() => {
+        if (!settings.tenantConnection) return;
+        let cancelled = false;
+        setTenantContext(undefined);
+        setTenantError("");
+        workfront.getTenantSubmissionContext().then(value => {
+            if (!cancelled) setTenantContext(value);
+        }).catch(error => { if (!cancelled) setTenantError(errorMessage(error)); });
+        return () => { cancelled = true; };
+    }, [settings, workfront, refresh, healthRevision]);
+
+    useEffect(() => {
+        if (!settings.tenantConnection || !tenantContext || !description) return;
+        const available = description.formats.filter(value => tenantContext.upload.contentTypes.includes(EXPORT_CONTENT_TYPES[value]!));
+        setFormat(previous => available.includes(previous) ? previous : available[0] ?? previous);
+    }, [settings, tenantContext, description]);
 
     useEffect(() => {
         if (!hasSubmissions) setNewSubmissionOpen(false);
@@ -129,13 +183,14 @@ function ApprovalForm({ settings, sdk, onDisconnect, onReceiptSaved, disconnecti
     }, [approvals, project, refresh]);
 
     async function submit() {
-        if (submissionLock.current || busy || disconnecting || sessionExpired || !project || !templateId || items.length || !description) return;
+        if (submissionLock.current || busy || disconnecting || interactionDisabled || sessionExpired || !uploadsAllowed || !project || !templateId || items.length || !description) return;
         submissionLock.current = true;
         setBusy(true);
         setError("");
         setPreparation("validating");
         onSubmittingChange(true);
         try {
+            const admission = settings.tenantConnection ? await workfront.getTenantSubmissionContext() : undefined;
             const receiptService = new DocumentReceipts(sdk);
             const { context: receiptContext } = await receiptService.load();
             const template = await approvals.getTemplate(templateId);
@@ -145,7 +200,7 @@ function ApprovalForm({ settings, sdk, onDisconnect, onReceiptSaved, disconnecti
             setPreparation("exporting");
             const exportDescription = await express.describe(scope);
             const files = await express.exportFiles(format, scope,
-                scope === "currentPage" ? exportDescription.pages.map(page => page.id) : undefined);
+                scope === "currentPage" ? exportDescription.pages.map(page => page.id) : undefined, admission?.upload);
             const afterExport = await express.describe(scope);
             if (receiptContext.expressDocumentId !== await sdk.app.document.id() ||
                 exportDescription.pages.map(page => page.id).join("\0") !== afterExport.pages.map(page => page.id).join("\0")) {
@@ -157,7 +212,8 @@ function ApprovalForm({ settings, sdk, onDisconnect, onReceiptSaved, disconnecti
                 await receiptService.record(receiptContext, {
                     submissionId: item.submissionId, documentId: item.document.ID,
                     documentVersionId: item.document.currentVersionID, workfrontHost: settings.workfrontHost,
-                    fileName: item.fileName.slice(0, 256), submittedAt: new Date().toISOString(), format, scope
+                    fileName: item.fileName.slice(0, 256), submittedAt: new Date().toISOString(), format, scope,
+                    ...(settings.tenantConnection ? { tenantConnection: settings.tenantConnection } : {})
                 });
                 onReceiptSaved();
             };
@@ -179,7 +235,8 @@ function ApprovalForm({ settings, sdk, onDisconnect, onReceiptSaved, disconnecti
             await submitVersionGroup({
                 group, plan, files, templates: Object.fromEntries(plan.included.map(entry => [entry.artifactId, template])),
                 versions: new VersioningClient(settings), groups: new VersionGroups(sdk),
-                workfrontHost: settings.workfrontHost, workfront, approvals, onUpdate: setItems,
+                workfrontHost: settings.workfrontHost, tenantConnection: settings.tenantConnection,
+                workfront, approvals, onUpdate: setItems,
                 onDocumentAttached: recordAttached
             });
             onReceiptSaved();
@@ -193,7 +250,7 @@ function ApprovalForm({ settings, sdk, onDisconnect, onReceiptSaved, disconnecti
     }
 
     async function resumeApproval(itemsToResume: SubmissionItem[]) {
-        if (submissionLock.current || busy || disconnecting || sessionExpired || !submittedTemplate) return;
+        if (submissionLock.current || busy || disconnecting || interactionDisabled || sessionExpired || !submittedTemplate) return;
         submissionLock.current = true;
         setBusy(true);
         setError("");
@@ -218,20 +275,16 @@ function ApprovalForm({ settings, sdk, onDisconnect, onReceiptSaved, disconnecti
     }
 
     return <>
-        <div className="connection-bar">
-            <div><span className="eyebrow">{settings.oauthExpiresAt === undefined ? "Developer connection" :
-                sessionExpired ? "Session expired" : "Connected to Workfront"}</span>
-                <span className="connection-host" title={settings.workfrontHost}>{settings.workfrontHost}</span></div>
-            <Button size="s" variant="secondary" disabled={busy || disconnecting} onClick={onDisconnect}>
-                {disconnecting && <ProgressCircle slot="icon" size="s" indeterminate label="Disconnecting" />}
-                {disconnecting ? "Disconnecting..." : "Disconnect"}
-            </Button>
-        </div>
-        {sessionExpired && <p role="alert" className="error">{sessionError || "Your Adobe session has expired."} Save any submission details,
-            then disconnect and sign in again. No submission will be retried automatically.</p>}
+        {sessionExpired && <div>
+            <p role="alert" className="error">{sessionError || "It's time to sign in again. Your Workfront session has expired."}
+                {!settings.tenantConnection && " Save any submission details, then disconnect and sign in again."}
+                {" "}No submission will be retried automatically.</p>
+            {settings.tenantConnection && <Button variant="accent" disabled={busy || disconnecting || interactionDisabled}
+                onClick={signInAgain}>Sign in again</Button>}
+        </div>}
         {preparation ? <SubmissionResults items={items} busy={busy} workfrontHost={settings.workfrontHost}
             preparation={preparation} preparationError={error}
-            onContinueApproval={sessionExpired || settings.workfrontTokenType === "Bearer" ? undefined : resumeApproval}
+            onContinueApproval={sessionExpired || (settings.workfrontTokenType === "Bearer" && !settings.tenantConnection) ? undefined : resumeApproval}
             projectName={project?.name ?? ""} onNewSubmission={() => {
                 setItems([]);
                 setError("");
@@ -285,16 +338,20 @@ function ApprovalForm({ settings, sdk, onDisconnect, onReceiptSaved, disconnecti
                 if (chosen) setFormat(chosen);
             }}>
             {!description && <option value="png">Reading document...</option>}
-            {description?.formats.map(value => <option key={value} value={value}>{value.toUpperCase()}</option>)}
+            {formats.map(value => <option key={value} value={value}>{value.toUpperCase()}</option>)}
         </select>
         {scope === "entireDocument" && (format === "png" || format === "jpg") &&
             <p className="hint">Each page becomes a separate file and approval.</p>}
         {description?.hasMotion && <p className="hint">Videos are exported as the entire document in MP4 format.</p>}
         {descriptionError && <p role="alert" className="error">{descriptionError}</p>}
+        {tenantError && <p role="alert" className="error">{tenantError}</p>}
+        {settings.tenantConnection && description && tenantContext && !formats.length &&
+            <p role="alert" className="error">No export format is supported by both this document and the upload service.</p>}
         <p className="hint">Refresh after editing your Express document.</p>
         </section>
         <div className="submit-area">
-            <Button variant="accent" disabled={busy || disconnecting || sessionExpired || !project || !templateId || !description || items.length > 0}
+            <Button variant="accent" disabled={busy || disconnecting || interactionDisabled || sessionExpired || !uploadsAllowed || !project || !templateId || !description || items.length > 0 ||
+                Boolean(settings.tenantConnection && (!tenantContext || !formats.includes(format)))}
                 onClick={submit}>{busy ? "Preparing submission..." : "Submit for approval"}</Button>
             <p className="hint">A new file and approval will be created in Workfront.</p>
         </div>
@@ -304,17 +361,49 @@ function ApprovalForm({ settings, sdk, onDisconnect, onReceiptSaved, disconnecti
 
 export default function App({ addOnUISdk }: { addOnUISdk: AddOnSDKAPI }) {
     const [settings, setSettings] = useState<Settings | null>(null);
+    const settingsRef = useRef(settings);
+    settingsRef.current = settings;
+    const [disabledHost, setDisabledHost] = useState<string>();
+    const disabledHostRef = useRef<string>();
+    const [connectionExpired, setConnectionExpired] = useState(false);
     const [receiptRevision, setReceiptRevision] = useState(0);
     const [submitting, setSubmitting] = useState(false);
+    const [versionBusy, setVersionBusy] = useState(false);
+    const [healthBusy, setHealthBusy] = useState(false);
+    const [uploadsAllowed, setUploadsAllowed] = useState(true);
+    const [healthRevision, setHealthRevision] = useState(0);
+    const refreshHealthAdmission = useCallback(() => setHealthRevision(value => value + 1), []);
     const [versionOpen, setVersionOpen] = useState(false);
+    const [configurationProblem, setConfigurationProblem] = useState(false);
+    const handleSubscriptionStatus = useCallback((status: TenantSubscriptionStatus) => {
+        setUploadsAllowed(status.submissionAllowed);
+        const administratorProblem = status.isAdmin && (!status.submissionAllowed || Boolean(status.health));
+        setConfigurationProblem(administratorProblem);
+        if (administratorProblem) setVersionOpen(false);
+    }, []);
     const [hasSubmissions, setHasSubmissions] = useState(false);
     const [restoring, setRestoring] = useState(true);
+    const [lastTenantHost, setLastTenantHost] = useState<string>();
+    const [signInRequired, setSignInRequired] = useState(false);
     const [connectionError, setConnectionError] = useState("");
     const [disconnecting, setDisconnecting] = useState(false);
     const [developerMode, setDeveloperMode] = useState(false);
     const developerClicks = useRef({ count: 0, started: 0 });
     const [theme, setTheme] = useState<"light" | "dark">(addOnUISdk.app.ui.theme === "dark" ? "dark" : "light");
+    const showDisabled = useCallback((host: string) => {
+        disabledHostRef.current = host;
+        settingsRef.current = null;
+        setDisabledHost(host);
+        setSettings(null);
+        setConnectionError("");
+        setVersionOpen(false);
+        setConfigurationProblem(false);
+        setSubmitting(false);
+        setVersionBusy(false);
+        setHealthBusy(false);
+    }, []);
     function handleDeveloperClick() {
+        if (!legacyDeveloperTools) return;
         const clicks = developerClicks.current;
         const now = Date.now();
         if (!clicks.count || now - clicks.started > 2000) {
@@ -329,20 +418,63 @@ export default function App({ addOnUISdk }: { addOnUISdk: AddOnSDKAPI }) {
     }
     useEffect(() => {
         let cancelled = false;
-        restoreRememberedSession(addOnUISdk.instance.clientStorage).then(value => {
-            if (!cancelled) setSettings(value);
-        }).catch(error => { if (!cancelled) setConnectionError(errorMessage(error)); })
+        let host: string | undefined;
+        async function restore() {
+            const storage = addOnUISdk.instance.clientStorage;
+            if (SERVICE_MODE !== "multiTenant") return restoreRememberedSession(storage);
+            host = await rememberedTenantHost(storage);
+            if (!host || cancelled) return null;
+            setLastTenantHost(host);
+            setSignInRequired(true);
+            return restoreRememberedTenantSession(storage, host);
+        }
+        restore().then(value => {
+            if (!cancelled && !disabledHostRef.current) setSettings(value);
+        }).catch(error => {
+            if (cancelled) return;
+            if (host && isOrganizationDisabled(error)) showDisabled(host);
+            else setConnectionError(errorMessage(error));
+        })
             .finally(() => { if (!cancelled) setRestoring(false); });
         return () => { cancelled = true; };
     }, [addOnUISdk]);
+    useEffect(() => onOrganizationDisabled(rejected => {
+        const current = settingsRef.current;
+        if (SERVICE_MODE === "multiTenant" && current?.tenantConnection &&
+            rejected.workfrontHost === current.workfrontHost && rejected.imsOrgId === current.imsOrgId &&
+            rejected.tenantConnection?.tenantId === current.tenantConnection.tenantId &&
+            rejected.tenantConnection.connectionId === current.tenantConnection.connectionId) {
+            showDisabled(current.workfrontHost);
+        }
+    }), [showDisabled]);
+    async function leaveDisabled() {
+        const host = disabledHostRef.current;
+        if (!host) return;
+        await forgetTenantBrowserReference(addOnUISdk.instance.clientStorage, host);
+        disabledHostRef.current = undefined;
+        setDisabledHost(undefined);
+        setLastTenantHost(host);
+        setSignInRequired(false);
+        setConnectionExpired(false);
+    }
     async function disconnect() {
-        if (disconnecting) return;
+        if (disconnecting || healthBusy || versionBusy || submitting) return;
         setDisconnecting(true);
         setConnectionError("");
         try {
-            await disconnectRememberedSession(addOnUISdk.instance.clientStorage, settings ?? undefined);
+            if (settings?.tenantConnection) {
+                await disconnectRememberedTenantSession(addOnUISdk.instance.clientStorage, settings.workfrontHost, settings);
+                setLastTenantHost(settings.workfrontHost);
+                setSignInRequired(false);
+            } else {
+                await disconnectRememberedSession(addOnUISdk.instance.clientStorage, settings ?? undefined);
+            }
             setSettings(null);
+            setConnectionExpired(false);
+            setVersionOpen(false);
             setSubmitting(false);
+            setUploadsAllowed(true);
+            setConfigurationProblem(false);
         } catch (error) {
             setConnectionError(`Disconnect could not be confirmed: ${errorMessage(error)}`);
         } finally { setDisconnecting(false); }
@@ -352,14 +484,46 @@ export default function App({ addOnUISdk }: { addOnUISdk: AddOnSDKAPI }) {
         addOnUISdk.app.on(AppEvent.themechange, changeTheme);
         return () => addOnUISdk.app.off(AppEvent.themechange, changeTheme);
     }, [addOnUISdk]);
+    const submissionContent = <>
+        {!submitting && <SubmissionVersions sdk={addOnUISdk} settings={settings} revision={receiptRevision}
+            onOpen={setVersionOpen} onHistoryLoaded={setHasSubmissions}
+            onBusyChange={setVersionBusy} externalBusy={healthBusy} uploadsAllowed={uploadsAllowed}
+            onChanged={() => setReceiptRevision(value => value + 1)} />}
+        {versionOpen ? null : restoring ? <LoadingIndicator label="Restoring your Workfront connection..." /> :
+            settings ? uploadsAllowed || !settings.tenantConnection ? <ApprovalForm settings={settings} sdk={addOnUISdk}
+                onReconnect={value => {
+                    if (!disabledHostRef.current) {
+                        settingsRef.current = value;
+                        setConnectionExpired(false); setSettings(value);
+                    }
+                }}
+                onSessionExpiredChange={setConnectionExpired} disconnecting={disconnecting} interactionDisabled={versionBusy || healthBusy}
+                uploadsAllowed={uploadsAllowed} healthRevision={healthRevision}
+                hasSubmissions={hasSubmissions} onSubmittingChange={setSubmitting}
+                onReceiptSaved={() => setReceiptRevision(value => value + 1)} /> : null :
+                <ConnectionSettings sdk={addOnUISdk} developerMode={legacyDeveloperTools && developerMode}
+                    initialHost={lastTenantHost} signInRequired={signInRequired}
+                    onDisabled={showDisabled}
+                    onConnect={value => {
+                        if (!disabledHostRef.current) {
+                            settingsRef.current = value;
+                            setConnectionError(""); setConnectionExpired(false); setUploadsAllowed(true); setConfigurationProblem(false); setSettings(value);
+                        }
+                    }} />}
+    </>;
     return <Theme system="express" scale="medium" color={theme}>
         <main className="container" data-theme={theme}>
+            <div className="panel-content">
             <header className="panel-header">
-                <button type="button" className="eyebrow developer-mode-trigger" onClick={handleDeveloperClick}>Workfront approvals</button>
-                <h1>{settings ? "Submit for approval" : "Connect to Workfront"}</h1>
-                <p className="hint">Send your Express content for review with Workfront and Frame.io.</p>
+                {legacyDeveloperTools ?
+                    <button type="button" className="eyebrow developer-mode-trigger" onClick={handleDeveloperClick}>Workfront approvals</button> :
+                    <span className="eyebrow">Workfront approvals</span>}
+                <h1>{disabledHost ? "Organization access" : configurationProblem ? "Workfront configuration" : settings ? "Submit for approval" : "Connect to Workfront"}</h1>
+                <p className="hint">{disabledHost ? "Your organization's normal integration access is blocked." :
+                    configurationProblem ? "Review this connection's administrator configuration." :
+                    "Send your Express content for review with Workfront and Frame.io."}</p>
             </header>
-            {developerMode && <div className="connection-bar">
+            {legacyDeveloperTools && developerMode && <div className="connection-bar">
                 <span role="status">Developer mode enabled</span>
                 <Button size="s" variant="secondary" onClick={() => {
                     developerClicks.current.count = 0;
@@ -367,22 +531,21 @@ export default function App({ addOnUISdk }: { addOnUISdk: AddOnSDKAPI }) {
                 }}>Hide developer tools</Button>
             </div>}
             {connectionError && <p role="alert" className="error">{connectionError}</p>}
-            {!settings && connectionError && <Button variant="secondary" disabled={disconnecting} onClick={disconnect}>
+            {SERVICE_MODE === "singleTenant" && !settings && connectionError && <Button variant="secondary" disabled={disconnecting} onClick={disconnect}>
                 {disconnecting && <ProgressCircle slot="icon" size="s" indeterminate label="Disconnecting" />}
                 {disconnecting ? "Disconnecting..." : "Forget saved connection"}
             </Button>}
-            {!submitting && <SubmissionVersions sdk={addOnUISdk} settings={settings} revision={receiptRevision}
-                onOpen={setVersionOpen} onHistoryLoaded={setHasSubmissions}
-                onChanged={() => setReceiptRevision(value => value + 1)} />}
-            {developerMode && !submitting && !versionOpen && settings &&
-                <DocumentSubmissions sdk={addOnUISdk} settings={settings} revision={receiptRevision}
-                    onRefresh={() => setReceiptRevision(value => value + 1)} />}
-            {versionOpen ? null : restoring ? <LoadingIndicator label="Restoring your Workfront connection..." /> : settings ? <ApprovalForm settings={settings} sdk={addOnUISdk}
-                    onDisconnect={disconnect} disconnecting={disconnecting}
-                        hasSubmissions={hasSubmissions} onSubmittingChange={setSubmitting}
-                        onReceiptSaved={() => setReceiptRevision(value => value + 1)} /> :
-                <ConnectionSettings sdk={addOnUISdk} developerMode={developerMode}
-                    onConnect={value => { setConnectionError(""); setSettings(value); }} />}
+            {disabledHost ? <OrganizationDisabled key={disabledHost} host={disabledHost} oauth={addOnUISdk.app.oauth}
+                onLeave={leaveDisabled} /> : settings?.tenantConnection ? <SubscriptionHealth
+                key={`${settings.tenantConnection.tenantId}/${settings.tenantConnection.connectionId}`}
+                settings={settings} oauth={addOnUISdk.app.oauth} disabled={submitting || versionBusy || disconnecting}
+                onBusyChange={setHealthBusy} onStatusChange={handleSubscriptionStatus} onChecked={refreshHealthAdmission}>
+                {submissionContent}</SubscriptionHealth> : submissionContent}
+            </div>
+            {settings && <ConnectedWorkfront host={settings.workfrontHost}
+                label={settings.oauthExpiresAt === undefined ? "Developer connection" :
+                    connectionExpired ? "Session expired" : "Connected to Workfront"}
+                disabled={submitting || versionBusy || healthBusy} disconnecting={disconnecting} onDisconnect={disconnect} />}
         </main>
     </Theme>;
 }

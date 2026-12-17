@@ -1,12 +1,20 @@
-export const DEFAULT_WORKFRONT_HOST = "bilbroug.my.workfront.adobe.com";
-export const DEFAULT_APPROVAL_PROXY_URL = "https://27200-expressuraproxy-stage.adobeioruntime.net/api/v1/web/expressuraproxy/approval-proxy";
-export const DEFAULT_WORKFRONT_PROXY_URL = "https://27200-expressuraproxy-stage.adobeioruntime.net/api/v1/web/expressuraproxy/workfront-proxy";
-export const DEFAULT_OAUTH_EXCHANGE_URL = "https://27200-expressuraproxy-stage.adobeioruntime.net/api/v1/web/expressuraproxy/oauth-code-exchange";
-export const DEFAULT_IMS_ORG_ID = "33C1401053CF76370A490D4C@AdobeOrg";
-export const OAUTH_CLIENT_ID = "c0a9ff877a784c63a6846f7679583b77";
+import defaultDeployment from "./deployment.defaults.json";
+
+export const DEVELOPER_TOOLS_ENABLED = typeof __ADDON_DEVTOOLS__ === "undefined" || __ADDON_DEVTOOLS__;
+const deployment = typeof __ADDON_DEPLOYMENT__ === "undefined" ? defaultDeployment : __ADDON_DEPLOYMENT__;
+export const SERVICE_MODE = deployment.serviceMode;
+
+export const DEFAULT_PROXY_BASE_URL = deployment.proxyBaseUrl;
+export const DEFAULT_WORKFRONT_HOST = deployment.workfrontHost;
+export const DEFAULT_APPROVAL_PROXY_URL = `${DEFAULT_PROXY_BASE_URL}/approval-proxy`;
+export const DEFAULT_WORKFRONT_PROXY_URL = `${DEFAULT_PROXY_BASE_URL}/workfront-proxy`;
+export const DEFAULT_OAUTH_EXCHANGE_URL = `${DEFAULT_PROXY_BASE_URL}/oauth-code-exchange`;
+export const DEFAULT_IMS_ORG_ID = deployment.imsOrgId;
+export const OAUTH_CLIENT_ID = deployment.spaClientId;
 export const OAUTH_SCOPES = "openid profile additional_info.projectedProductContext additional_info.roles";
-export const OAUTH_WEB_CLIENT_ID = "1d8eef8a31ba46d6ae11d4971bb4b1cc";
-export const OAUTH_SESSION_URL = "https://27200-expressuraproxy-stage.adobeioruntime.net/api/v1/web/expressuraproxy/oauth-session";
+export const OAUTH_WEB_CLIENT_ID = deployment.webClientId;
+export const OAUTH_SESSION_URL = `${DEFAULT_PROXY_BASE_URL}/oauth-session`;
+export const OAUTH_SESSION_STORAGE_KEY = deployment.sessionStorageKey;
 export const FRAME_POLL_INTERVAL_MS = 2500;
 export const FRAME_POLL_TIMEOUT_MS = 120_000;
 export const UPLOAD_POLL_INTERVAL_MS = 2000;
@@ -23,6 +31,7 @@ export interface ConnectionSettings {
     oauthExpiresAt?: number;
     oauthSessionId?: string;
     oauthSessionExpiresAt?: number;
+    tenantConnection?: { tenantId: string; connectionId: string };
 }
 
 export function validateConnection(settings: ConnectionSettings): ConnectionSettings {
@@ -60,6 +69,11 @@ export function validateConnection(settings: ConnectionSettings): ConnectionSett
             !Number.isSafeInteger(settings.oauthSessionExpiresAt) || settings.oauthSessionExpiresAt! <= Date.now())) {
         throw new Error("The remembered Adobe session is invalid or expired. Sign in again.");
     }
+    if (settings.tenantConnection !== undefined && (!settings.oauthSessionId ||
+        !/^[A-Za-z0-9_-]{16,128}$/.test(settings.tenantConnection.tenantId) ||
+        !/^[A-Za-z0-9_-]{16,128}$/.test(settings.tenantConnection.connectionId))) {
+        throw new Error("The remembered tenant connection is invalid. Sign in again.");
+    }
     return {
         workfrontHost,
         workfrontToken,
@@ -71,6 +85,7 @@ export function validateConnection(settings: ConnectionSettings): ConnectionSett
         ...(settings.oauthExpiresAt !== undefined ? { oauthExpiresAt: settings.oauthExpiresAt } : {}),
         ...(settings.oauthSessionId !== undefined ? {
             oauthSessionId: settings.oauthSessionId, oauthSessionExpiresAt: settings.oauthSessionExpiresAt
-        } : {})
+        } : {}),
+        ...(settings.tenantConnection ? { tenantConnection: { ...settings.tenantConnection } } : {})
     };
 }

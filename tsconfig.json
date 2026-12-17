@@ -6,6 +6,7 @@
         "jsx": "react-jsx",
         "module": "ESNext",
         "moduleResolution": "bundler",
+        "resolveJsonModule": true,
         "rootDir": "src",
         "outDir": "dist",
         "target": "ES2022",

@@ -1,6 +1,8 @@
 import type { ExportFormat } from "../services/express";
+import type { ConnectionSettings } from "../config";
 
 export const RECEIPT_KEY = "workfrontApprovals.v1";
+type TenantConnection = NonNullable<ConnectionSettings["tenantConnection"]>;
 export interface SubmissionReceipt {
     submissionId: string;
     documentId: string;
@@ -10,10 +12,11 @@ export interface SubmissionReceipt {
     submittedAt: string;
     format: ExportFormat;
     scope: "currentPage" | "entireDocument";
+    tenantConnection?: TenantConnection;
 }
 
 export interface ReceiptCollection {
-    version: 1;
+    version: 1 | 2;
     expressDocumentId: string;
     receipts: SubmissionReceipt[];
     omitted: number;
@@ -30,11 +33,21 @@ export interface ReceiptApi {
     removeReceipts(context: ReceiptContext, receipts: ReceiptReference[]): ReceiptCollection | undefined;
 }
 
-export type ReceiptReference = Pick<SubmissionReceipt, "submissionId" | "documentId" | "documentVersionId" | "workfrontHost">;
+export type ReceiptReference = Pick<SubmissionReceipt, "submissionId" | "documentId" | "documentVersionId" | "workfrontHost" | "tenantConnection">;
+
+function sameConnection(left: TenantConnection | undefined, right: TenantConnection | undefined): boolean {
+    return left?.tenantId === right?.tenantId && left?.connectionId === right?.connectionId;
+}
+
+export function receiptMatchesConnection(receipt: Pick<ReceiptReference, "workfrontHost" | "tenantConnection">,
+    settings: Pick<ConnectionSettings, "workfrontHost" | "tenantConnection">): boolean {
+    return receipt.workfrontHost === settings.workfrontHost && sameConnection(receipt.tenantConnection, settings.tenantConnection);
+}
 
 export function sameReceipt(left: ReceiptReference, right: ReceiptReference): boolean {
     return left.submissionId === right.submissionId && left.documentId === right.documentId &&
-        left.documentVersionId === right.documentVersionId && left.workfrontHost === right.workfrontHost;
+        left.documentVersionId === right.documentVersionId && left.workfrontHost === right.workfrontHost &&
+        sameConnection(left.tenantConnection, right.tenantConnection);
 }
 
 const fields = ["submissionId", "documentId", "documentVersionId", "workfrontHost", "fileName", "submittedAt", "format", "scope"];
@@ -42,8 +55,21 @@ function isObject(value: unknown): value is Record<string, unknown> {
     return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function isConnection(value: unknown): value is TenantConnection {
+    return isObject(value) && Object.keys(value).length === 2 &&
+        typeof value.tenantId === "string" && /^[A-Za-z0-9_-]{16,128}$/.test(value.tenantId) &&
+        typeof value.connectionId === "string" && /^[A-Za-z0-9_-]{16,128}$/.test(value.connectionId);
+}
+
+export function isReceiptReference(value: unknown): value is ReceiptReference {
+    return isObject(value) && ["submissionId", "documentId", "documentVersionId", "workfrontHost"].every(key =>
+        typeof value[key] === "string" && value[key].length > 0) &&
+        (value.tenantConnection === undefined || isConnection(value.tenantConnection));
+}
+
 export function isReceipt(value: unknown): value is SubmissionReceipt {
-    return isObject(value) && Object.keys(value).length === fields.length &&
+    return isObject(value) && Object.keys(value).every(key => fields.includes(key) || key === "tenantConnection") &&
+        (value.tenantConnection === undefined || isConnection(value.tenantConnection)) &&
         fields.every(key => typeof value[key] === "string" && value[key].length > 0 && value[key].length <= 256) &&
         typeof value.workfrontHost === "string" &&
         /^[a-z0-9-]+(?:\.my)?\.workfront(?:\.adobe)?\.com$/.test(value.workfrontHost) &&
@@ -59,15 +85,47 @@ export function parseReceipts(raw: string | undefined): ReceiptCollection | unde
         throw new Error("The document's saved submission metadata is malformed. It has not been overwritten.");
     }
     if (!isObject(value) || Object.keys(value).some(key =>
-        !["version", "expressDocumentId", "receipts", "omitted"].includes(key)) ||
-        value.version !== 1 || typeof value.expressDocumentId !== "string" || !value.expressDocumentId ||
-        !Array.isArray(value.receipts) || value.receipts.length > 20 || !value.receipts.every(isReceipt) ||
+        !["version", "expressDocumentId", "receipts", "omitted", ...(value.version === 2 ? ["connections"] : [])].includes(key)) ||
+        (value.version !== 1 && value.version !== 2) || typeof value.expressDocumentId !== "string" || !value.expressDocumentId ||
+        !Array.isArray(value.receipts) || value.receipts.length > 20 ||
         typeof value.omitted !== "number" || !Number.isSafeInteger(value.omitted) || value.omitted < 0) {
         throw new Error("The document's saved submission metadata is unsupported. It has not been overwritten.");
     }
+    let receipts: unknown[] = value.receipts;
+    if (value.version === 2) {
+        const connections = value.connections;
+        if (!Array.isArray(connections) || connections.length > 20 || !connections.every(isConnection) ||
+            new Set(connections.map(connection => JSON.stringify([connection.tenantId, connection.connectionId]))).size !== connections.length) {
+            throw new Error("The document's saved customer associations are invalid. Saved links were kept.");
+        }
+        receipts = receipts.map(receipt => {
+            if (!isObject(receipt) || Object.keys(receipt).some(key => !fields.includes(key) && key !== "connection") ||
+                (receipt.connection !== undefined && (!Number.isSafeInteger(receipt.connection) ||
+                    typeof receipt.connection !== "number" || receipt.connection < 0 || receipt.connection >= connections.length))) {
+                throw new Error("The document's saved customer association is invalid. Saved links were kept.");
+            }
+            const { connection, ...base } = receipt;
+            return { ...base, ...(typeof connection === "number" ? { tenantConnection: connections[connection] } : {}) };
+        });
+    } else if (receipts.some(receipt => isObject(receipt) && Object.keys(receipt).some(key => !fields.includes(key)))) {
+        throw new Error("The document's saved submission metadata is unsupported. It has not been overwritten.");
+    }
+    if (!receipts.every(isReceipt)) throw new Error("The document's saved submission receipts are invalid. Saved links were kept.");
     return {
-        version: 1, expressDocumentId: value.expressDocumentId, receipts: value.receipts, omitted: value.omitted
+        version: value.version, expressDocumentId: value.expressDocumentId, receipts, omitted: value.omitted
     };
+}
+
+export function serializeReceipts(collection: ReceiptCollection): string {
+    if (collection.version === 1) return JSON.stringify(collection);
+    const connections: TenantConnection[] = [];
+    const receipts = collection.receipts.map(({ tenantConnection, ...receipt }) => {
+        if (!tenantConnection) return receipt;
+        let connection = connections.findIndex(value => sameConnection(value, tenantConnection));
+        if (connection < 0) { connection = connections.length; connections.push(tenantConnection); }
+        return { ...receipt, connection };
+    });
+    return JSON.stringify({ ...collection, receipts, connections });
 }
 
 export function utf8Size(value: string): number {
@@ -86,16 +144,17 @@ export function mergeReceipt(
     const previous = parseReceipts(raw);
     const sameDocument = previous?.expressDocumentId === documentId;
     const collection: ReceiptCollection = {
-        version: 1, expressDocumentId: documentId,
-        receipts: [receipt, ...(sameDocument ? previous.receipts.filter(item => item.submissionId !== receipt.submissionId) : [])],
+        version: receipt.tenantConnection || (sameDocument && previous.version === 2) ? 2 : 1, expressDocumentId: documentId,
+        receipts: [receipt, ...(sameDocument ? previous.receipts.filter(item => item.submissionId !== receipt.submissionId ||
+            !receiptMatchesConnection(item, receipt)) : [])],
         omitted: sameDocument ? previous.omitted : 0
     };
-    while ((collection.receipts.length > 20 || utf8Size(JSON.stringify(collection)) > availableBytes) &&
+    while ((collection.receipts.length > 20 || utf8Size(serializeReceipts(collection)) > availableBytes) &&
         collection.receipts.length > 1) {
         collection.receipts.pop();
         collection.omitted++;
     }
-    if (utf8Size(JSON.stringify(collection)) > availableBytes) {
+    if (utf8Size(serializeReceipts(collection)) > availableBytes) {
         throw new Error("The Express document has insufficient metadata space for this submission receipt.");
     }
     return collection;

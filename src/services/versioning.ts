@@ -4,7 +4,7 @@ import {
     submissionGroupSchema, versionContextSchema, type SubmissionGroup
 } from "../contracts/versioning";
 import { IntegrationError } from "./http";
-import { requestProxy } from "./proxy";
+import { assertTenantBinding, requestProxy } from "./proxy";
 
 export const attachedVersionSchema = z.object({
     ID: z.string().min(1), currentVersionID: z.string().min(1), name: z.string()
@@ -13,6 +13,16 @@ export class VersioningClient {
     constructor(private readonly settings: ConnectionSettings) {}
 
     private async call<T>(body: object, schema: z.ZodType<T>) {
+        if (this.settings.tenantConnection) {
+            const response = await requestProxy(this.settings, this.settings.workfrontProxyUrl,
+                { ...body, tokenType: this.settings.workfrontTokenType }, z.object({
+                    requestId: z.string(), data: z.object({
+                        tenantId: z.string(), connectionId: z.string(), imsOrgId: z.string(), workfrontHost: z.string(), result: schema
+                    }).strict()
+                }), { timeoutMs: 60_000 });
+            assertTenantBinding(this.settings, response.data);
+            return response.data.result;
+        }
         const response = await requestProxy(this.settings, this.settings.workfrontProxyUrl,
             { ...body, tokenType: this.settings.workfrontTokenType },
             z.object({ requestId: z.string(), data: schema }), { timeoutMs: 60_000 });

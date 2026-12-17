@@ -1,18 +1,18 @@
 import addOnSandboxSdk from "add-on-sdk-document-sandbox";
 import { editor } from "express-document-sdk";
-import { mergeReceipt, parseReceipts, RECEIPT_KEY, sameReceipt, utf8Size, type ReceiptApi } from "./contracts/receipts";
-import { GROUPS_KEY, parseGroupReferences, type GroupReferenceApi } from "./contracts/versioning";
+import { mergeReceipt, parseReceipts, RECEIPT_KEY, sameReceipt, receiptMatchesConnection, serializeReceipts, isReceiptReference, utf8Size, type ReceiptApi } from "./contracts/receipts";
+import { GROUPS_KEY, parseGroupReferences, serializeGroupReferences, type GroupReferenceApi } from "./contracts/versioning";
 
 const api: ReceiptApi & GroupReferenceApi = {
     forgetGroup(sourceDocumentId, rootId, reference) {
         const root = editor.documentRoot;
         if (root.id !== rootId) throw new Error("The Express document changed before its group link could be removed.");
-        parseGroupReferences(JSON.stringify({ sourceDocumentId, groups: [reference] }), sourceDocumentId);
+        parseGroupReferences(serializeGroupReferences(sourceDocumentId, [reference]), sourceDocumentId);
         const metadata = root.addOnData;
         const previous = parseGroupReferences(metadata.getItem(GROUPS_KEY), sourceDocumentId);
-        const groups = previous.filter(group => group.id !== reference.id || group.workfrontHost !== reference.workfrontHost);
+        const groups = previous.filter(group => group.id !== reference.id || !receiptMatchesConnection(group, reference));
         if (groups.length === previous.length) return;
-        if (groups.length) metadata.setItem(GROUPS_KEY, JSON.stringify({ sourceDocumentId, groups }));
+        if (groups.length) metadata.setItem(GROUPS_KEY, serializeGroupReferences(sourceDocumentId, groups));
         else metadata.removeItem(GROUPS_KEY);
     },
     readGroupReferences() {
@@ -24,8 +24,8 @@ const api: ReceiptApi & GroupReferenceApi = {
         const metadata = root.addOnData;
         const raw = metadata.getItem(GROUPS_KEY);
         const previous = parseGroupReferences(raw, sourceDocumentId);
-        const groups = [reference, ...previous.filter(group => group.id !== reference.id)];
-        const value = JSON.stringify({ sourceDocumentId, groups });
+        const groups = [reference, ...previous.filter(group => group.id !== reference.id || !receiptMatchesConnection(group, reference))];
+        const value = serializeGroupReferences(sourceDocumentId, groups);
         parseGroupReferences(value, sourceDocumentId);
         const available = metadata.remainingQuota.sizeInBytes + (raw === undefined ? -utf8Size(GROUPS_KEY) : utf8Size(raw));
         if (utf8Size(value) > available) throw new Error("There is insufficient Express metadata space for another submission group. No upload was started.");
@@ -41,15 +41,13 @@ const api: ReceiptApi & GroupReferenceApi = {
         const raw = metadata.getItem(RECEIPT_KEY);
         const bytes = metadata.remainingQuota.sizeInBytes + (raw === undefined ? -utf8Size(RECEIPT_KEY) : utf8Size(raw));
         const collection = mergeReceipt(raw, context.expressDocumentId, receipt, bytes);
-        metadata.setItem(RECEIPT_KEY, JSON.stringify(collection));
+        metadata.setItem(RECEIPT_KEY, serializeReceipts(collection));
         return collection;
     },
     removeReceipts(context, receipts) {
         const root = editor.documentRoot;
         if (root.id !== context.rootId) throw new Error("The Express document changed before its saved links could be removed.");
-        if (!Array.isArray(receipts) || receipts.length > 20 || receipts.some(receipt =>
-            !receipt || [receipt.submissionId, receipt.documentId, receipt.documentVersionId, receipt.workfrontHost]
-                .some(value => typeof value !== "string" || !value))) {
+        if (!Array.isArray(receipts) || receipts.length > 20 || !receipts.every(isReceiptReference)) {
             throw new Error("The saved links to remove are invalid.");
         }
         const metadata = root.addOnData;
@@ -65,7 +63,7 @@ const api: ReceiptApi & GroupReferenceApi = {
             return undefined;
         }
         const next = { ...collection, receipts: remaining };
-        metadata.setItem(RECEIPT_KEY, JSON.stringify(next));
+        metadata.setItem(RECEIPT_KEY, serializeReceipts(next));
         return next;
     }
 };

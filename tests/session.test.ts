@@ -3,8 +3,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { OAUTH_SESSION_URL, OAUTH_WEB_CLIENT_ID } from "../src/config";
 import { requestProxy } from "../src/services/proxy";
+import defaultDeployment from "../src/deployment.defaults.json";
 import {
-    disconnectRememberedSession, restoreRememberedSession, startRememberedSession
+    disconnectRememberedSession, restoreRememberedSession, startRememberedSession,
+    startRememberedTenantSession, restoreRememberedTenantSession, disconnectRememberedTenantSession, rememberedTenantHost,
+    forgetTenantBrowserReference
 } from "../src/services/session";
 
 vi.mock("https://express.adobe.com/static/add-on-sdk/sdk.js", () => ({}));
@@ -39,6 +42,239 @@ function setup() {
 }
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
 
+const tenantConnection = {
+    serviceMode: "multiTenant", registered: true,
+    tenantId: "tenant-synthetic-aaaaaaaa", connectionId: "connection-synthetic-aaaaaaaa",
+    imsOrgId: `${"1".repeat(24)}@AdobeOrg`, workfrontHost: "customer.my.workfront.adobe.com",
+    submission: { allowed: false, code: "TENANT_SUBMISSION_NOT_READY", message: "Not ready.", deliveryStatus: "unverified" }
+};
+async function setupTenant() {
+    const h = setup();
+    const response = { ...h.token, connection: tenantConnection };
+    h.fetch.mockReset().mockResolvedValueOnce(data(response));
+    const settings = await startRememberedTenantSession(h.oauth, h.storage, tenantConnection.workfrontHost);
+    return { ...h, settings, response };
+}
+
+describe("remembered registered-instance sessions", () => {
+    it("clears only the deleted or abandoned account's local capability without touching document metadata or invoking revoked sessions", async () => {
+        const { storage, values, fetch } = await setupTenant();
+        const before = fetch.mock.calls.length;
+        const other = "unrelated.my.workfront.adobe.com";
+        const ownKey = [...values.keys()].find(key => key.includes(".tenant.v2."))!;
+        values.set(ownKey.replace(tenantConnection.workfrontHost, other), { unrelated: true });
+        values.set("unrelated-browser-preference", "keep");
+        await forgetTenantBrowserReference(storage, tenantConnection.workfrontHost);
+        expect(values.has(ownKey)).toBe(false);
+        expect([...values.keys()].some(key => key.endsWith(".tenant.lastHost.v1"))).toBe(false);
+        expect(values.get(ownKey.replace(tenantConnection.workfrontHost, other))).toEqual({ unrelated: true });
+        expect(values.get("unrelated-browser-preference")).toBe("keep");
+        expect(fetch).toHaveBeenCalledTimes(before);
+        expect(storage.clear).not.toHaveBeenCalled();
+    });
+    it("never reads, refreshes or deletes an old single-tenant account in a multi-tenant deployment", async () => {
+        const { storage, fetch } = setup();
+        try {
+            vi.stubGlobal("__ADDON_DEPLOYMENT__", { ...defaultDeployment, serviceMode: "multiTenant" });
+            vi.resetModules();
+            const selected = await import("../src/services/session");
+            expect(await selected.restoreRememberedSession(storage)).toBeNull();
+            expect(storage.getItem).not.toHaveBeenCalled();
+            expect(storage.removeItem).not.toHaveBeenCalled();
+            expect(fetch).not.toHaveBeenCalled();
+        } finally { vi.unstubAllGlobals(); vi.resetModules(); }
+    });
+
+    it("uses confidential PKCE and stores only an isolated capability and immutable tenant descriptor", async () => {
+        const { values, oauth, fetch, settings, token, storage } = await setupTenant();
+        expect(oauth.authorize.mock.calls[0]![0]).toMatchObject({
+            clientId: OAUTH_WEB_CLIENT_ID, codeChallenge: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/)
+        });
+        expect(oauth.authorize.mock.calls[0]![0].scope).toContain("offline_access");
+        expect(fetch).toHaveBeenCalledTimes(1);
+        expect(JSON.parse(fetch.mock.calls[0]![1].body)).toMatchObject({
+            operation: "exchangeTenant", host: tenantConnection.workfrontHost, code: "one-time-code"
+        });
+        expect(settings).toMatchObject({
+            workfrontHost: tenantConnection.workfrontHost, imsOrgId: tenantConnection.imsOrgId,
+            tenantConnection: { tenantId: tenantConnection.tenantId, connectionId: tenantConnection.connectionId }
+        });
+        const [key, saved] = [...values.entries()][0]!;
+        expect(key).toContain(`.tenant.v2.${tenantConnection.workfrontHost}`);
+        expect(saved).toEqual({
+            sessionId: token.sessionId, sessionExpiresAt: token.sessionExpiresAt, clientId: OAUTH_WEB_CLIENT_ID,
+            workfrontHost: tenantConnection.workfrontHost, imsOrgId: tenantConnection.imsOrgId,
+            tenantId: tenantConnection.tenantId, connectionId: tenantConnection.connectionId
+        });
+        expect(JSON.stringify(saved)).not.toContain(token.access_token);
+        fetch.mockClear();
+        expect(await restoreRememberedSession(storage)).toBeNull();
+        expect(fetch).not.toHaveBeenCalled();
+    });
+
+    it("finds the last remembered tenant and resumes automatically without OAuth or extending its expiry", async () => {
+        const { storage, response, fetch, oauth, token } = await setupTenant();
+        fetch.mockReset().mockResolvedValueOnce(data(response));
+        vi.mocked(storage.getItem).mockClear();
+        const host = await rememberedTenantHost(storage);
+        expect(host).toBe(tenantConnection.workfrontHost);
+        expect(await restoreRememberedTenantSession(storage, host!)).toMatchObject({
+            oauthSessionId: token.sessionId, oauthSessionExpiresAt: token.sessionExpiresAt
+        });
+        expect(JSON.parse(fetch.mock.calls[0]![1].body)).toEqual({
+            operation: "resumeTenant", host: tenantConnection.workfrontHost, sessionId: token.sessionId
+        });
+        expect(oauth.authorize).toHaveBeenCalledTimes(1);
+    });
+
+    it("rejects replaced tenants, customer hosts, organizations, connections and session credentials", async () => {
+        const { storage, fetch, response } = await setupTenant();
+        for (const changed of [
+            { tenantId: "replacement-tenant-aaaa" }, { connectionId: "replacement-connection-aaaa" },
+            { imsOrgId: `${"2".repeat(24)}@AdobeOrg` }, { workfrontHost: "other.my.workfront.adobe.com" }
+        ]) {
+            fetch.mockReset().mockResolvedValueOnce(data({ ...response, connection: { ...tenantConnection, ...changed } }));
+            await expect(restoreRememberedTenantSession(storage, tenantConnection.workfrontHost))
+                .rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+            expect(fetch).toHaveBeenCalledTimes(1);
+        }
+        fetch.mockReset().mockResolvedValueOnce(data({ ...response, sessionId: "different".padEnd(43, "s") }));
+        await expect(restoreRememberedTenantSession(storage, tenantConnection.workfrontHost))
+            .rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+        fetch.mockReset().mockResolvedValueOnce(data({ ...response, sessionExpiresAt: response.sessionExpiresAt + 1 }));
+        await expect(restoreRememberedTenantSession(storage, tenantConnection.workfrontHost))
+            .rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+    });
+
+    it("refreshes through the tenant operation once and forwards the fresh individual token with the registered org", async () => {
+        vi.useFakeTimers();
+        const { settings, token, fetch, response } = await setupTenant();
+        vi.setSystemTime(settings.oauthExpiresAt! - 30_000);
+        fetch.mockReset().mockImplementation(async (url: string) => url === OAUTH_SESSION_URL ?
+            data({ ...response, access_token: "fresh-tenant-token" }) : json({ ok: true }));
+        await Promise.all([1, 2, 3].map(() => requestProxy(settings, settings.workfrontProxyUrl, {}, z.object({ ok: z.literal(true) }))));
+        const sessions = fetch.mock.calls.filter(call => call[0] === OAUTH_SESSION_URL);
+        expect(sessions).toHaveLength(1);
+        expect(JSON.parse(sessions[0]![1].body)).toEqual({
+            operation: "resumeTenant", host: tenantConnection.workfrontHost, sessionId: token.sessionId
+        });
+        for (const call of fetch.mock.calls.filter(call => call[0] !== OAUTH_SESSION_URL)) {
+            expect(call[1].headers.Authorization).toBe("Bearer fresh-tenant-token");
+            expect(call[1].headers["X-Workfront-Access-Token"]).toBe("fresh-tenant-token");
+            expect(call[1].headers["x-gw-ims-org-id"]).toBe(tenantConnection.imsOrgId);
+        }
+    });
+
+    it("keeps the revocation capability after failure and never reads or erases another host or the legacy account", async () => {
+        const { storage, values, settings, fetch } = await setupTenant();
+        values.set("unrelated-legacy-session", { sessionId: "legacy" });
+        const key = [...values.keys()][0]!;
+        const otherKey = key.replace(tenantConnection.workfrontHost, "other.my.workfront.adobe.com");
+        values.set(otherKey, { sessionId: "other" });
+        fetch.mockReset().mockRejectedValueOnce(new TypeError("Synthetic outage"));
+        await expect(disconnectRememberedTenantSession(storage, tenantConnection.workfrontHost, settings))
+            .rejects.toMatchObject({ code: "NETWORK_ERROR" });
+        expect(values.size).toBe(4);
+        fetch.mockReset().mockResolvedValueOnce(data({ disconnected: true }));
+        await disconnectRememberedTenantSession(storage, tenantConnection.workfrontHost, settings);
+        expect(JSON.parse(fetch.mock.calls[0]![1].body).operation).toBe("disconnectTenant");
+        expect(values.has(key)).toBe(false);
+        expect(values.size).toBe(3);
+        expect(await rememberedTenantHost(storage)).toBe(tenantConnection.workfrontHost);
+        expect(await restoreRememberedTenantSession(storage, tenantConnection.workfrontHost)).toBeNull();
+    });
+
+    it("revokes a new tenant grant when browser persistence fails and does not report successful sign-in", async () => {
+        const { storage, oauth, fetch, token } = setup();
+        fetch.mockReset().mockResolvedValueOnce(data({ ...token, connection: tenantConnection }))
+            .mockResolvedValueOnce(data({ disconnected: true }));
+        vi.mocked(storage.setItem).mockRejectedValueOnce(new Error("Browser storage full"));
+        await expect(startRememberedTenantSession(oauth, storage, tenantConnection.workfrontHost))
+            .rejects.toMatchObject({ code: "OAUTH_CONNECTION_FAILED", message: expect.stringContaining("Browser storage full") });
+        expect(JSON.parse(fetch.mock.calls[1]![1].body)).toEqual({
+            operation: "disconnectTenant", sessionId: token.sessionId, host: tenantConnection.workfrontHost
+        });
+    });
+
+    it("allows explicit recovery of corrupted saved metadata without pretending an unknown capability was revoked", async () => {
+        const { storage, values, token, fetch } = await setupTenant();
+        const key = [...values.keys()][0]!;
+        values.set(key, { sessionId: token.sessionId, clientId: "corrupted-metadata" });
+        await expect(restoreRememberedTenantSession(storage, tenantConnection.workfrontHost))
+            .rejects.toMatchObject({ code: "SESSION_INVALID" });
+        fetch.mockReset().mockResolvedValueOnce(data({ disconnected: true }));
+        await disconnectRememberedTenantSession(storage, tenantConnection.workfrontHost);
+        expect(JSON.parse(fetch.mock.calls[0]![1].body).sessionId).toBe(token.sessionId);
+        expect(values.has(key)).toBe(false);
+        values.set(key, { sessionId: "invalid" });
+        fetch.mockClear();
+        await expect(disconnectRememberedTenantSession(storage, tenantConnection.workfrontHost))
+            .rejects.toMatchObject({ code: "SESSION_INVALID", message: expect.stringContaining("could not be identified") });
+        expect(values.has(key)).toBe(false);
+        expect(fetch).not.toHaveBeenCalled();
+    });
+
+    it("does not retry unknown tenant resumes, and blocks an expired browser capability before networking", async () => {
+        vi.useFakeTimers();
+        const { storage, token, fetch } = await setupTenant();
+        fetch.mockReset().mockRejectedValueOnce(new TypeError("Synthetic lost acknowledgment"));
+        await expect(restoreRememberedTenantSession(storage, tenantConnection.workfrontHost))
+            .rejects.toMatchObject({ code: "NETWORK_ERROR" });
+        expect(fetch).toHaveBeenCalledTimes(1);
+        fetch.mockClear();
+        vi.setSystemTime(token.sessionExpiresAt);
+        await expect(restoreRememberedTenantSession(storage, tenantConnection.workfrontHost))
+            .rejects.toMatchObject({ code: "SESSION_EXPIRED", message: expect.stringContaining("30-day limit") });
+        expect(await rememberedTenantHost(storage)).toBe(tenantConnection.workfrontHost);
+        expect(fetch).not.toHaveBeenCalled();
+    });
+
+    it("discovers a lone older tenant session without reading legacy or other-workspace accounts, and retains its address after expiry", async () => {
+        const { storage, values, fetch } = setup();
+        const otherWorkspace = "other-workspace.tenant.v2.elsewhere.my.workfront.adobe.com";
+        values.set(otherWorkspace, { sessionId: "unrelated" });
+        values.set("unrelated-legacy-session", { sessionId: "legacy" });
+        expect(await rememberedTenantHost(storage)).toBeUndefined();
+        const key = `${defaultDeployment.sessionStorageKey}.tenant.v2.${tenantConnection.workfrontHost}`;
+        values.set(key, {
+            sessionId: "s".repeat(43), sessionExpiresAt: Date.now() - 1, clientId: OAUTH_WEB_CLIENT_ID,
+            workfrontHost: tenantConnection.workfrontHost, imsOrgId: tenantConnection.imsOrgId,
+            tenantId: tenantConnection.tenantId, connectionId: tenantConnection.connectionId
+        });
+        const host = await rememberedTenantHost(storage);
+        expect(host).toBe(tenantConnection.workfrontHost);
+        await expect(restoreRememberedTenantSession(storage, host!)).rejects.toMatchObject({ code: "SESSION_EXPIRED" });
+        expect(values.has(key)).toBe(false);
+        expect(await rememberedTenantHost(storage)).toBe(host);
+        expect(values.has(otherWorkspace)).toBe(true);
+        expect(values.has("unrelated-legacy-session")).toBe(true);
+        expect(fetch).not.toHaveBeenCalled();
+    });
+
+    it("does not choose an arbitrary older saved account when there is no last-instance reference", async () => {
+        const { storage, values, fetch } = setup();
+        const prefix = `${defaultDeployment.sessionStorageKey}.tenant.v2.`;
+        for (const host of ["first.my.workfront.adobe.com", "second.my.workfront.adobe.com"]) values.set(prefix + host, {});
+        expect(await rememberedTenantHost(storage)).toBeUndefined();
+        expect(storage.setItem).not.toHaveBeenCalled();
+        expect(fetch).not.toHaveBeenCalled();
+    });
+
+    it("revokes the new session if saving the last-instance reference fails", async () => {
+        const { storage, values, oauth, fetch, token } = setup();
+        fetch.mockReset().mockResolvedValueOnce(data({ ...token, connection: tenantConnection }))
+            .mockResolvedValueOnce(data({ disconnected: true }));
+        vi.mocked(storage.setItem).mockImplementation(async (key, value) => {
+            if (key.endsWith(".lastHost.v1")) throw new Error("Cannot remember address");
+            values.set(key, value);
+        });
+        await expect(startRememberedTenantSession(oauth, storage, tenantConnection.workfrontHost))
+            .rejects.toMatchObject({ code: "OAUTH_CONNECTION_FAILED", message: expect.stringContaining("Cannot remember address") });
+        expect(values.size).toBe(0);
+        expect(JSON.parse(fetch.mock.calls[1]![1].body).operation).toBe("disconnectTenant");
+    });
+});
+
 describe("remembered OAuth sessions", () => {
     it("uses the Web App credential with PKCE and stores only a session credential, then restores without a popup", async () => {
         const { storage, values, token, oauth, fetch } = setup();
@@ -56,6 +292,29 @@ describe("remembered OAuth sessions", () => {
         expect(await restoreRememberedSession(storage)).toMatchObject({ oauthSessionId: token.sessionId });
         expect(JSON.parse(fetch.mock.calls[0]![1].body)).toEqual({ operation: "resume", sessionId: token.sessionId });
         expect(oauth.authorize).toHaveBeenCalledTimes(1);
+    });
+    it("never reads, clears or sends another workspace's saved session to the selected endpoint", async () => {
+        const { storage, values, fetch } = setup();
+        const oldKey = "workfront.oauthSession.v1";
+        values.set(oldKey, { sessionId: "old".padEnd(43, "s"), sessionExpiresAt: Date.now() + 100000,
+            clientId: OAUTH_WEB_CLIENT_ID });
+        vi.stubGlobal("__ADDON_DEPLOYMENT__", {
+            proxyBaseUrl: "https://synthetic-new.adobeioruntime.net/api/v1/web/expressuraproxy",
+            spaClientId: "a".repeat(32), webClientId: "b".repeat(32), imsOrgId: `${"0".repeat(24)}@AdobeOrg`,
+            workfrontHost: "synthetic.my.workfront.adobe.com", sessionStorageKey: "synthetic-workspace-session-key"
+        });
+        vi.resetModules();
+        try {
+            const selected = await import("../src/services/session");
+            expect(await selected.restoreRememberedSession(storage)).toBeNull();
+            await selected.disconnectRememberedSession(storage);
+            expect(values.has(oldKey)).toBe(true);
+            expect(fetch).not.toHaveBeenCalled();
+            expect(storage.getItem).toHaveBeenCalledWith("synthetic-workspace-session-key");
+        } finally {
+            vi.unstubAllGlobals();
+            vi.resetModules();
+        }
     });
 
     it("deduplicates near-expiry refreshes and supplies the fresh token to every pending proxy request", async () => {

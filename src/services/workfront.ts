@@ -4,8 +4,11 @@ import {
     dispatchedUploadSchema, preparedUploadSchema, uploadStatusSchema, type UploadReference
 } from "../contracts/uploads";
 import { IntegrationError, requestResponse } from "./http";
-import { requestProxy } from "./proxy";
+import { assertTenantBinding, requestProxy } from "./proxy";
 import { VersioningClient } from "./versioning";
+import { tenantSubmissionContextSchema, tenantDeletionEvidenceSchema } from "../contracts/tenancy";
+import type { ReceiptReference } from "../contracts/receipts";
+import { EXPORT_CONTENT_TYPES } from "./express";
 
 const projectSchema = z.object({ ID: z.string().min(1), name: z.string() });
 export type Project = z.infer<typeof projectSchema>;
@@ -14,11 +17,9 @@ const documentSchema = z.object({
     currentVersionID: z.string().min(1),
     name: z.string()
 });
+const tenantDocumentId = z.string().regex(/^[a-fA-F0-9]{32}$/);
+const tenantDocumentSchema = z.object({ ID: tenantDocumentId, currentVersionID: tenantDocumentId }).strict();
 export type UploadedDocument = z.infer<typeof documentSchema>;
-const contentTypes: Record<string, string> = {
-    png: "image/png", jpg: "image/jpeg", pdf: "application/pdf", mp4: "video/mp4",
-    pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation"
-};
 const envelope = <T>(schema: z.ZodType<T>) => z.object({ requestId: z.string().min(1), data: schema });
 const uncertainRequest = (error: unknown) => error instanceof IntegrationError &&
     (error.reconciliationRequired || ["NETWORK_ERROR", "INVALID_RESPONSE"].includes(error.code) ||
@@ -27,9 +28,25 @@ const uncertainRequest = (error: unknown) => error instanceof IntegrationError &
 export class WorkfrontClient {
     constructor(private readonly settings: ConnectionSettings) {}
 
-    private call<T>(body: object, schema: z.ZodType<T>, workfrontToken = false, signal?: AbortSignal) {
+    private call<T>(body: object, schema: z.ZodType<T>, workfrontToken = false, signal?: AbortSignal, timeoutMs?: number) {
         return requestProxy(this.settings, this.settings.workfrontProxyUrl, body, envelope(schema),
-            { workfrontToken, signal });
+            { workfrontToken, signal, timeoutMs });
+    }
+
+    async getTenantSubmissionContext() {
+        const { data } = await this.call({ operation: "getTenantSubmissionContext" }, tenantSubmissionContextSchema);
+        assertTenantBinding(this.settings, data);
+        return data;
+    }
+
+    async getTenantDeletionEvidence(receipts: Pick<ReceiptReference, "submissionId" | "documentId" | "documentVersionId">[]) {
+        const { data } = await this.call({ operation: "getTenantDeletionEvidence", receipts }, tenantDeletionEvidenceSchema);
+        assertTenantBinding(this.settings, data);
+        if (data.evidence.some(item => !receipts.some(receipt => item.submissionId === receipt.submissionId &&
+            item.documentId === receipt.documentId && item.documentVersionId === receipt.documentVersionId))) {
+            throw new IntegrationError("Deletion evidence did not match the saved submission.", "INVALID_RESPONSE");
+        }
+        return data;
     }
 
     private async apiRequest<T>(
@@ -116,7 +133,7 @@ export class WorkfrontClient {
         operationId?: string;
         target?: { documentId: string; documentVersionId: string };
     } = {}): Promise<UploadedDocument> {
-        const contentType = file.type || contentTypes[fileName.split(".").at(-1)?.toLowerCase() ?? ""];
+        const contentType = file.type || EXPORT_CONTENT_TYPES[fileName.split(".").at(-1)?.toLowerCase() ?? ""];
         if (!file.size || !contentType || /["/\\\u0000-\u001f\u007f]/.test(fileName) ||
             !fileName.length || new TextEncoder().encode(fileName).length > 255) {
             throw new IntegrationError("The exported file must be nonempty and have a supported type and a filename of at most 255 UTF-8 bytes.",
@@ -170,6 +187,20 @@ export class WorkfrontClient {
         reference.jobId = jobId;
         publish();
         const handle = await this.waitForUpload({ ...reference, uploadId: prepared.uploadId, jobId }, file, fileName);
+        if (this.settings.tenantConnection && !options.operationId) {
+            try {
+                const { data } = await this.call({
+                    operation: "attachTenantDocument", uploadId: prepared.uploadId, projectId
+                }, tenantDocumentSchema, true, undefined, 60_000);
+                return { ...data, name: fileName };
+            } catch (error) {
+                if (uncertainRequest(error)) throw new IntegrationError(
+                    `Attachment could not be confirmed. Keep the upload reference; do not upload again. ${error instanceof Error ? error.message : ""}`,
+                    "TENANT_ATTACHMENT_UNCONFIRMED", true, error instanceof IntegrationError ? error.requestId : undefined
+                );
+                throw error;
+            }
+        }
         if (options.operationId) {
             try {
                 const attached = await new VersioningClient(this.settings).attach({

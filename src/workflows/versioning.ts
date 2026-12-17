@@ -8,6 +8,7 @@ import type { VersionGroups } from "../services/receipts";
 import type { WorkfrontClient } from "../services/workfront";
 import { approveAttachedDocument, type SubmissionItem } from "./submit";
 import { buildApprovalPaths } from "./approval-paths";
+import type { ConnectionSettings } from "../config";
 
 export interface VersionPlanItem {
     artifactId: string;
@@ -120,6 +121,7 @@ interface VersionOptions {
     versions: Pick<VersioningClient, "context" | "saveGroup">;
     groups: Pick<VersionGroups, "remember">;
     workfrontHost: string;
+    tenantConnection?: ConnectionSettings["tenantConnection"];
     workfront: Pick<WorkfrontClient, "uploadDocument">;
     approvals: Pick<ApprovalProxyClient, "createApproval" | "getApproval">;
     onUpdate: (items: SubmissionItem[]) => void;
@@ -164,7 +166,7 @@ export async function submitVersionGroup(options: VersionOptions): Promise<Submi
             templateId: options.templates[options.plan.included[index]!.artifactId]!.templateId, state: "pending"
         })) }
     });
-    await options.groups.remember(group, options.workfrontHost);
+    await options.groups.remember(group, options.workfrontHost, options.tenantConnection);
     return runVersionGroup(options, group);
 }
 

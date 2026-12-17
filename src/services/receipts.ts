@@ -1,7 +1,7 @@
 import type { AddOnSDKAPI } from "@adobe/ccweb-add-on-sdk-types/iframe-ui";
 import { RuntimeType } from "https://express.adobe.com/static/add-on-sdk/sdk.js";
 import { parseReceipts, type ReceiptApi, type ReceiptContext, type ReceiptReference, type SubmissionReceipt } from "../contracts/receipts";
-import { parseGroupReferences, type GroupReferenceApi, type SubmissionGroup } from "../contracts/versioning";
+import { parseGroupReferences, type GroupReference, type GroupReferenceApi, type SubmissionGroup } from "../contracts/versioning";
 
 export class DocumentReceipts {
     constructor(private readonly sdk: AddOnSDKAPI) {}
@@ -60,17 +60,20 @@ export class VersionGroups {
         if (sourceDocumentId !== await this.sdk.app.document.id()) throw new Error("The Express document changed.");
         return parseGroupReferences(raw, sourceDocumentId);
     }
-    async remember(group: SubmissionGroup, workfrontHost: string) {
+    async remember(group: SubmissionGroup, workfrontHost: string, tenantConnection?: GroupReference["tenantConnection"]) {
         if (group.sourceDocumentId !== await this.sdk.app.document.id()) throw new Error("The Express document changed.");
         const api = await this.api();
         const { rootId } = await api.readGroupReferences();
-        await api.rememberGroup(group.sourceDocumentId, rootId, { id: group.id, workfrontHost });
+        if (group.sourceDocumentId !== await this.sdk.app.document.id()) throw new Error("The Express document changed.");
+        await api.rememberGroup(group.sourceDocumentId, rootId, { id: group.id, workfrontHost,
+            ...(tenantConnection ? { tenantConnection } : {}) });
     }
-    async forget(group: SubmissionGroup, workfrontHost: string) {
+    async forget(group: SubmissionGroup, workfrontHost: string, tenantConnection?: GroupReference["tenantConnection"]) {
         if (group.sourceDocumentId !== await this.sdk.app.document.id()) throw new Error("The Express document changed.");
         const api = await this.api();
         const { rootId } = await api.readGroupReferences();
         if (group.sourceDocumentId !== await this.sdk.app.document.id()) throw new Error("The Express document changed.");
-        await api.forgetGroup(group.sourceDocumentId, rootId, { id: group.id, workfrontHost });
+        await api.forgetGroup(group.sourceDocumentId, rootId, { id: group.id, workfrontHost,
+            ...(tenantConnection ? { tenantConnection } : {}) });
     }
 }

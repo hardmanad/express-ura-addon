@@ -1,19 +1,94 @@
 import React, { useRef, useState } from "react";
 import { Button } from "@swc-react/button";
 import { ProgressCircle } from "@swc-react/progress-circle";
-import { DEFAULT_APPROVAL_PROXY_URL, DEFAULT_WORKFRONT_HOST, DEFAULT_WORKFRONT_PROXY_URL, validateConnection, type ConnectionSettings as Settings } from "../config";
+import { DEVELOPER_TOOLS_ENABLED, SERVICE_MODE, DEFAULT_APPROVAL_PROXY_URL, DEFAULT_WORKFRONT_HOST, DEFAULT_WORKFRONT_PROXY_URL, validateConnection, type ConnectionSettings as Settings } from "../config";
 import { errorMessage } from "../services/http";
 import type { AddOnSDKAPI } from "@adobe/ccweb-add-on-sdk-types/iframe-ui";
 import { connectToWorkfront } from "../services/auth";
 import { disconnectRememberedSession, startRememberedSession } from "../services/session";
+import { runSignInDiagnostic, type SignInDiagnosticReport } from "../services/diagnostics";
+import TenantSetup from "./TenantSetup";
 
-export default function ConnectionSettings({ sdk, onConnect, developerMode = false }: {
+export function SignInDiagnosticResults({ report }: { report: SignInDiagnosticReport }) {
+    const statuses = { verified: "Verified", unverified: "Unverified", failed: "Failed", notChecked: "Not checked" };
+    return <section aria-labelledby="diagnostic-heading">
+        <h3 id="diagnostic-heading">Sign-in diagnostic</h3>
+        <p>Panel-only Adobe OAuth and token exchange completed. This check did not connect the panel or save a session.</p>
+        <dl>
+            {([
+                ["Adobe individual identity", report.data.adobeIdentity],
+                [report.data.organizationScope === "configuredBackend" ?
+                    "Configured backend authorization" : "Selected organization membership", report.data.organizationAccess],
+                ["Workfront project access", report.data.workfrontAccess]
+            ] as const).map(([label, check]) => <React.Fragment key={label}>
+                <dt>{label}: <strong>{statuses[check.status]}</strong></dt>
+                <dd role={check.status === "failed" ? "alert" : undefined}>
+                    {check.message} <span className="hint">({check.code})</span>
+                </dd>
+            </React.Fragment>)}
+        </dl>
+        {report.data.workfrontHost && <p>Checked Workfront instance: {report.data.workfrontHost}</p>}
+        <p className="hint">This uses the SPA credential, not remembered Web App sign-in. It does not certify
+            external-organization discovery, administrator rights, URA access, or subscription readiness.</p>
+        <p className="hint">Diagnostic request: {report.requestId}</p>
+    </section>;
+}
+
+type ConnectionProps = {
     sdk: AddOnSDKAPI; onConnect: (settings: Settings) => void; developerMode?: boolean;
+    initialHost?: string; signInRequired?: boolean;
+    onDisabled?: (host: string) => void;
+};
+
+export default function ConnectionSettings(props: ConnectionProps) {
+    return SERVICE_MODE === "multiTenant" ? <MultiTenantConnection {...props} /> : <SingleTenantConnection {...props} />;
+}
+
+export function MultiTenantConnection({ sdk, onConnect, initialHost, signInRequired, onDisabled }: ConnectionProps) {
+    const lock = useRef(false);
+    const [busy, setBusy] = useState(false);
+    async function runLocked<T,>(work: () => Promise<T>): Promise<T | undefined> {
+        if (lock.current) return;
+        lock.current = true;
+        setBusy(true);
+        try { return await work(); }
+        finally { lock.current = false; setBusy(false); }
+    }
+    return <TenantSetup oauth={sdk.app.oauth} storage={sdk.instance?.clientStorage}
+        busy={busy} runLocked={runLocked} onConnect={onConnect} initialHost={initialHost} signInRequired={signInRequired}
+        onDisabled={onDisabled} />;
+}
+
+export function ConnectedWorkfront({ host, label, disabled, disconnecting, onDisconnect }: {
+    host: string; label: string; disabled: boolean; disconnecting: boolean; onDisconnect: () => void;
 }) {
+    const [open, setOpen] = useState(false);
+    return <footer className="connection-footer" aria-label="Workfront connection">
+        <button type="button" className="connection-toggle" aria-expanded={open}
+            aria-controls="workfront-connection-actions" onClick={() => setOpen(value => !value)}>
+            <span className="connection-summary"><span className="eyebrow">{label}</span>
+                <span className="connection-host" title={host}>{host}</span></span>
+        </button>
+        <div id="workfront-connection-actions" className="connection-actions" aria-hidden={!open}>
+            <div className="connection-actions-inner">
+                <div className="connection-disconnect">
+                    <Button size="s" variant="secondary" disabled={!open || disabled || disconnecting} onClick={onDisconnect}>
+                        {disconnecting && <ProgressCircle slot="icon" size="s" indeterminate label="Disconnecting" />}
+                        {disconnecting ? "Disconnecting..." : "Disconnect"}
+                    </Button>
+                </div>
+            </div>
+        </div>
+    </footer>;
+}
+
+function SingleTenantConnection({ sdk, onConnect, developerMode = false }: ConnectionProps) {
     const formRef = useRef<HTMLFormElement>(null);
     const connectingRef = useRef(false);
     const [connecting, setConnecting] = useState(false);
     const [remember, setRemember] = useState(true);
+    const [diagnosing, setDiagnosing] = useState(false);
+    const [diagnostic, setDiagnostic] = useState<SignInDiagnosticReport>();
     const [settings, setSettings] = useState<Settings>({
         workfrontHost: DEFAULT_WORKFRONT_HOST,
         workfrontToken: "",
@@ -28,6 +103,7 @@ export default function ConnectionSettings({ sdk, onConnect, developerMode = fal
     const connect = async () => {
         if (connectingRef.current) return;
         setError("");
+        setDiagnostic(undefined);
         if (!formRef.current?.reportValidity()) return;
         connectingRef.current = true;
         setConnecting(true);
@@ -47,6 +123,7 @@ export default function ConnectionSettings({ sdk, onConnect, developerMode = fal
         connectingRef.current = true;
         setConnecting(true);
         setError("");
+        setDiagnostic(undefined);
         try {
             if (remember) {
                 onConnect(await startRememberedSession(sdk.app.oauth, sdk.instance.clientStorage));
@@ -61,6 +138,23 @@ export default function ConnectionSettings({ sdk, onConnect, developerMode = fal
             setConnecting(false);
         }
     };
+    const diagnose = async () => {
+        if (connectingRef.current) return;
+        connectingRef.current = true;
+        setConnecting(true);
+        setDiagnosing(true);
+        setError("");
+        setDiagnostic(undefined);
+        try {
+            setDiagnostic(await runSignInDiagnostic(sdk.app.oauth));
+        } catch (error) {
+            setError(errorMessage(error));
+        } finally {
+            connectingRef.current = false;
+            setConnecting(false);
+            setDiagnosing(false);
+        }
+    };
     return <section aria-labelledby="connection-heading">
         <div className="connection-intro">
             <h2 id="connection-heading">Your review workflow, connected</h2>
@@ -71,17 +165,25 @@ export default function ConnectionSettings({ sdk, onConnect, developerMode = fal
             </label>
             <div className="submit-area">
                 <Button type="button" variant="accent" disabled={connecting} onClick={signIn}>
-                    {connecting && <ProgressCircle slot="icon" size="s" indeterminate label="Connecting to Workfront" />}
-                    {connecting ? "Connecting..." : "Connect to Workfront"}
+                    {connecting && !diagnosing && <ProgressCircle slot="icon" size="s" indeterminate label="Connecting to Workfront" />}
+                    {connecting && !diagnosing ? "Connecting..." : "Connect to Workfront"}
                 </Button>
             </div>
-            <p className="hint" role="status">{connecting ?
+            <Button type="button" variant="secondary" disabled={connecting} onClick={diagnose}>
+                {diagnosing && <ProgressCircle slot="icon" size="s" indeterminate label="Checking panel-only sign-in" />}
+                {diagnosing ? "Checking sign-in..." : "Check panel-only sign-in"}
+            </Button>
+            <p className="hint">Separate read-only diagnostic. It does not connect, remember this browser,
+                or modify Workfront documents.</p>
+            <p className="hint" role="status">{diagnosing ?
+                "Complete panel-only sign-in in the popup. Identity and authorization checks will appear below." : connecting ?
                 "Complete sign-in in the popup. Your Workfront and approval access will then be checked." :
                 remember ? "Refresh tokens stay encrypted on the server. This browser stores a sensitive session credential; use a trusted browser." :
                     "Panel-only sign-in uses the existing SPA credential. Tokens are cleared when this panel closes."}</p>
         </div>
         {error && <p role="alert" className="error">{error}</p>}
-        {developerMode && <details className="developer-settings">
+        {diagnostic && <SignInDiagnosticResults report={diagnostic} />}
+        {DEVELOPER_TOOLS_ENABLED && developerMode && <details className="developer-settings">
         <summary>Developer connection</summary>
         <p className="hint">Tokens stay in this panel's memory and are cleared when it closes or you disconnect.</p>
         <form ref={formRef} onSubmit={event => { event.preventDefault(); connect(); }}
@@ -124,7 +226,7 @@ export default function ConnectionSettings({ sdk, onConnect, developerMode = fal
                 onChange={event => update("imsOrgId", event.target.value)} />
             <div className="submit-area">
                 <Button type="button" variant="accent" disabled={connecting} onClick={connect}>
-                    {connecting && <ProgressCircle slot="icon" size="s" indeterminate label="Connecting to Workfront" />}
+                    {connecting && !diagnosing && <ProgressCircle slot="icon" size="s" indeterminate label="Connecting to Workfront" />}
                     Use developer connection
                 </Button>
             </div>

@@ -11,11 +11,20 @@ body { margin: 0; font-family: Arial, sans-serif; font-size: 14px; }
     --divider: #e5e5e5;
     --success: #176f40;
     --success-background: #eef8f1;
-    padding: 20px 16px;
-    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    height: 100dvh;
+    overflow: hidden;
     color: var(--foreground);
     background: var(--background);
     overflow-wrap: anywhere;
+}
+.panel-content {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 20px 16px;
 }
 .container[data-theme="dark"] {
     --background: #242424;
@@ -43,7 +52,7 @@ input, select {
     width: 100%;
     min-height: 38px;
 }
-input:focus-visible, select:focus-visible, a:focus-visible, summary:focus-visible, .developer-mode-trigger:focus-visible {
+input:focus-visible, select:focus-visible, a:focus-visible, summary:focus-visible, .developer-mode-trigger:focus-visible, .connection-toggle:focus-visible {
     outline: 2px solid #686dff;
     outline-offset: 2px;
 }
@@ -89,6 +98,70 @@ input:disabled, select:disabled { opacity: .6; }
     margin-top: 4px;
 }
 .connection-bar sp-button { flex-shrink: 0; }
+.connection-footer {
+    flex-shrink: 0;
+    border-top: 1px solid var(--divider);
+    padding: 12px 16px calc(12px + env(safe-area-inset-bottom, 0px));
+    background: var(--background);
+    max-height: 100%;
+    overflow-y: auto;
+}
+.connection-toggle {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    width: 100%;
+    padding: 0;
+    border: 0;
+    font: inherit;
+    color: inherit;
+    text-align: left;
+    background: none;
+    cursor: pointer;
+}
+.connection-summary { min-width: 0; }
+.connection-toggle::after {
+    content: "";
+    flex-shrink: 0;
+    width: 8px;
+    height: 8px;
+    border-right: 2px solid currentColor;
+    border-bottom: 2px solid currentColor;
+    transform: rotate(225deg);
+    transition: transform 180ms ease;
+}
+.connection-toggle[aria-expanded="true"]::after { transform: rotate(45deg); }
+.connection-actions {
+    display: grid;
+    grid-template-rows: 0fr;
+    visibility: hidden;
+    transition: grid-template-rows 180ms ease, visibility 180ms;
+}
+.connection-actions[aria-hidden="false"] {
+    grid-template-rows: 1fr;
+    visibility: visible;
+}
+.connection-actions-inner { min-height: 0; overflow: hidden; }
+.connection-disconnect { padding-top: 12px; }
+@media (prefers-reduced-motion: reduce) {
+    .connection-actions, .connection-toggle::after { transition: none; }
+}
+.subscription-health { padding: 16px 0; border-bottom: 1px solid var(--divider); }
+.subscription-health h2 { margin-bottom: 8px; }
+.subscription-health-list { list-style: none; padding: 0; margin: 12px 0; }
+.subscription-health-list > li { padding: 12px 0; border-bottom: 1px solid var(--divider); }
+.organization-disabled sp-button { margin: 8px 8px 0 0; }
+.organization-delete-confirmation {
+    display: grid;
+    gap: 12px;
+    padding: 14px;
+    margin: 14px 0;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+}
+.organization-delete-confirmation h3, .organization-delete-confirmation p,
+.organization-delete-confirmation label { margin: 0; }
 .form-section { padding: 20px 0; border-bottom: 1px solid var(--divider); }
 .step-number {
     display: inline-flex;
@@ -190,4 +263,16 @@ dd { margin: 4px 0 0; user-select: all; }
 .developer-settings { margin-top: 20px; }
 .developer-settings > summary { font-size: 13px; }
 .developer-settings[open] > summary { margin-bottom: 16px; }
+.tenant-workfront-address {
+    display: flex;
+    align-items: center;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--background);
+    margin-top: 8px;
+}
+.tenant-workfront-address input { flex: 1; min-width: 0; width: 0; border: 0; background: transparent; }
+.tenant-workfront-address span { flex-shrink: 0; padding-right: 9px; font-size: 12px; white-space: nowrap; }
+.tenant-workfront-address:focus-within { outline: 2px solid #686dff; outline-offset: 2px; }
+.tenant-workfront-address input:focus-visible { outline: none; }
 a { color: inherit; text-decoration: underline; }
