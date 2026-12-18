@@ -33,13 +33,43 @@ export const submissionGroupSchema = z.object({
     }).optional()
 });
 export type SubmissionGroup = z.infer<typeof submissionGroupSchema>;
+export const recoveryManifestSchema = z.object({
+    format: submissionGroupSchema.shape.format, scope: submissionGroupSchema.shape.scope,
+    pageCount: submissionGroupSchema.shape.pageCount,
+    files: z.array(z.tuple([id, id, id, id.optional()])).max(20),
+    excluded: z.array(z.tuple([id, id, id, id.optional()])).max(20)
+}).strict();
+export type RecoveryManifest = z.infer<typeof recoveryManifestSchema>;
 export interface GroupReference {
     id: string; workfrontHost: string; tenantConnection?: SubmissionReceipt["tenantConnection"];
+    recovery?: RecoveryManifest;
+    recoveryPending?: boolean;
+    recoveryUnavailable?: "metadata_quota" | "receipt_limit" | "unfinished_update" | "link_forgotten";
+}
+
+export function groupReference(group: SubmissionGroup, workfrontHost: string, tenantConnection?: GroupReference["tenantConnection"]): GroupReference {
+    const base = { id: group.id, workfrontHost, ...(tenantConnection ? { tenantConnection } : {}) };
+    if (!tenantConnection) return base;
+    if (!group.files.length) {
+        return { ...base, recoveryUnavailable: "unfinished_update" };
+    }
+    if (group.files.length + (group.excluded?.length ?? 0) > 20) return { ...base, recoveryUnavailable: "receipt_limit" };
+    const entry = (file: GroupFile): RecoveryManifest["files"][number] =>
+        file.pageId ? [file.documentId, file.documentVersionId, file.submissionId, file.pageId]
+            : [file.documentId, file.documentVersionId, file.submissionId];
+    return { ...base, recoveryPending: Boolean(group.attempt && group.attempt.state !== "completed"),
+        recovery: { format: group.format, scope: group.scope, pageCount: group.pageCount,
+        files: group.files.map(entry), excluded: (group.excluded ?? []).map(entry) } };
 }
 export interface GroupReferenceApi {
+    forgetPreviousDocumentLink(context: import("./receipts").ReceiptContext,
+        currentConnection: import("./receipts").ReceiptConnection,
+        receipts: import("./receipts").ReceiptReference[], references: GroupReference[]): void;
     readGroupReferences(): { rootId: string; raw: string | undefined };
     rememberGroup(sourceDocumentId: string, rootId: string, reference: GroupReference): void;
     forgetGroup(sourceDocumentId: string, rootId: string, reference: GroupReference): void;
+    reconnectGroup(context: import("./receipts").ReceiptContext, previous: GroupReference, replacement: GroupReference,
+        receipts: { previous: import("./receipts").ReceiptReference[]; replacement: SubmissionReceipt }[]): void;
 }
 export const GROUPS_KEY = "workfrontVersionGroups.v1";
 export function parseGroupReferences(raw: string | undefined, sourceDocumentId: string): GroupReference[] {
@@ -52,7 +82,10 @@ export function parseGroupReferences(raw: string | undefined, sourceDocumentId: 
             tenantConnection: z.object({
                 tenantId: z.string().regex(/^[A-Za-z0-9_-]{16,128}$/),
                 connectionId: z.string().regex(/^[A-Za-z0-9_-]{16,128}$/)
-            }).strict().optional()
+            }).strict().optional(),
+            recovery: recoveryManifestSchema.optional(),
+            recoveryPending: z.boolean().optional(),
+            recoveryUnavailable: z.enum(["metadata_quota", "receipt_limit", "unfinished_update", "link_forgotten"]).optional()
         }).strict()).max(20)
     }).strict().parse(JSON.parse(raw));
     if (saved.version !== 2 && saved.groups.some(group => group.tenantConnection)) {

@@ -18,7 +18,8 @@ export const tokenSchema = z.object({
 });
 const authorizationErrors: Record<string, string> = {
     POPUP_CLOSED: "Sign-in was cancelled. Select Connect to Workfront to try again.",
-    POPUP_BLOCKED: "The sign-in popup was blocked. Allow popups for Adobe Express and try again.",
+    POPUP_BLOCKED: "Your browser blocked the sign-in popup. Allow popups for Adobe Express, then start sign-in again " +
+        "from this panel. Opening the previously blocked popup manually will not complete this connection.",
     POPUP_TIMEOUT: "Sign-in timed out. Select Connect to Workfront to try again.",
     FAILED: "Adobe sign-in was not approved. Check this application's access and try again.",
     RESTRICTED_CLIENT_ID: "Adobe Express did not permit this OAuth client. Check its registration."

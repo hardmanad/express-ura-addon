@@ -38,13 +38,14 @@ type ConnectionProps = {
     sdk: AddOnSDKAPI; onConnect: (settings: Settings) => void; developerMode?: boolean;
     initialHost?: string; signInRequired?: boolean;
     onDisabled?: (host: string) => void;
+    newCustomer?: boolean; onUnregistered?: () => void;
 };
 
 export default function ConnectionSettings(props: ConnectionProps) {
     return SERVICE_MODE === "multiTenant" ? <MultiTenantConnection {...props} /> : <SingleTenantConnection {...props} />;
 }
 
-export function MultiTenantConnection({ sdk, onConnect, initialHost, signInRequired, onDisabled }: ConnectionProps) {
+export function MultiTenantConnection({ sdk, onConnect, initialHost, signInRequired, onDisabled, newCustomer, onUnregistered }: ConnectionProps) {
     const lock = useRef(false);
     const [busy, setBusy] = useState(false);
     async function runLocked<T,>(work: () => Promise<T>): Promise<T | undefined> {
@@ -56,7 +57,7 @@ export function MultiTenantConnection({ sdk, onConnect, initialHost, signInRequi
     }
     return <TenantSetup oauth={sdk.app.oauth} storage={sdk.instance?.clientStorage}
         busy={busy} runLocked={runLocked} onConnect={onConnect} initialHost={initialHost} signInRequired={signInRequired}
-        onDisabled={onDisabled} />;
+        onDisabled={onDisabled} newCustomer={newCustomer} onUnregistered={onUnregistered} />;
 }
 
 export function ConnectedWorkfront({ host, label, disabled, disconnecting, onDisconnect }: {

@@ -10,7 +10,7 @@ import { connectToWorkfront } from "../src/services/auth";
 import { requestProxy } from "../src/services/proxy";
 import { runSignInDiagnostic, type SignInDiagnostic } from "../src/services/diagnostics";
 import {
-    beginTenantSetup, checkTenantSetup, registerTenantConnection, connectRegisteredTenant,
+    beginTenantSetup, checkTenantSetup, registerTenantConnection, connectRegisteredTenant, connectTenantOrganization,
     workfrontHostFromSubdomain, provisionTenantSubscriptions, type TenantSetupSession
 } from "../src/services/tenant-setup";
 import { WorkfrontClient } from "../src/services/workfront";
@@ -416,6 +416,20 @@ describe("registered tenant onboarding", () => {
         expect(storage.setItem).not.toHaveBeenCalled();
         expect(storage.removeItem).not.toHaveBeenCalled();
     });
+    it("connects an organization for this panel using one fresh OAuth and one combined setup request", async () => {
+        const sdk = oauth();
+        const fetch = vi.fn().mockResolvedValueOnce(exchanged())
+            .mockResolvedValueOnce(json({ requestId: "setup", data: descriptor() }));
+        vi.stubGlobal("fetch", fetch);
+        const result = await connectTenantOrganization(sdk, host);
+        expect(sdk.authorize).toHaveBeenCalledOnce();
+        expect(fetch).toHaveBeenCalledTimes(2);
+        expect(JSON.parse(fetch.mock.calls[1]![1].body)).toEqual({ operation: "connectTenantOrganization", host });
+        expect(result.settings.workfrontHost).toBe(host);
+        expect(result.settings.imsOrgId).toBe(org);
+        expect(result.settings.oauthSessionId).toBeUndefined();
+        expect(result.settings.invocationToken).toBe(token.access_token);
+    });
     it("uses the individual grant and resolved organization for registered-instance project searches", async () => {
         const fetch = vi.fn().mockResolvedValueOnce(exchanged())
             .mockResolvedValueOnce(json({ requestId: "connect", data: descriptor() }))
@@ -614,6 +628,27 @@ describe("Adobe OAuth connection", () => {
             challenges.push(request.codeChallenge);
         }
         expect(new Set(challenges).size).toBe(2);
+    });
+
+    it("explains blocked-popup recovery without automatically retrying, and permits a fresh sign-in attempt", async () => {
+        const sdk = oauth();
+        sdk.authorize.mockResolvedValueOnce({
+            id: "blocked-authorization", code: "", redirectUri: redirects[0]!,
+            result: { status: AuthorizationStatus.POPUP_BLOCKED, description: "" }
+        });
+        const fetch = vi.fn().mockResolvedValueOnce(exchanged()).mockResolvedValueOnce(api()).mockResolvedValueOnce(templates());
+        vi.stubGlobal("fetch", fetch);
+        await expect(connectToWorkfront(sdk)).rejects.toMatchObject({
+            code: "OAUTH_AUTHORIZATION_FAILED",
+            message: expect.stringContaining("Allow popups for Adobe Express, then start sign-in again from this panel. " +
+                "Opening the previously blocked popup manually will not complete this connection.")
+        });
+        expect(sdk.authorize).toHaveBeenCalledTimes(1);
+        expect(fetch).not.toHaveBeenCalled();
+
+        expect(await connectToWorkfront(sdk)).toMatchObject({ workfrontToken: token.access_token });
+        expect(sdk.authorize).toHaveBeenCalledTimes(2);
+        expect(sdk.authorize.mock.calls[0]![0].codeChallenge).not.toBe(sdk.authorize.mock.calls[1]![0].codeChallenge);
     });
 
     it("does not exchange a code after popup cancellation or a mismatched callback", async () => {

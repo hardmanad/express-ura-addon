@@ -1,5 +1,34 @@
 # Workfront Approvals - Release notes
 
+## 0.3.2 - Organization lifecycle and document reconnection
+
+- Simplify organization setup to one administrator connection action, with clear guidance for non-admins.
+- Delete add-on accounts through durable background cleanup, then return to a fresh-customer setup experience.
+- Reconnect complete previous submission bundles after organization recreation without re-uploading files or recreating approvals.
+- Add **Forget previous document link** with confirmation; preserve Workfront content and current-connection links.
+
+Requires the compatible App Builder backend. The ZIP contains only the Express
+add-on; it does not deploy the backend.
+
+## 0.3.1 - Upload performance and status improvements
+
+- Reduce upload and attachment overhead, with concurrent file uploads and approvals.
+- Show version-update progress during Express export, including video rendering.
+- Display ESM version numbers from the system-managed ESM version index.
+- Clarify that unavailable documents may have been deleted or had their access changed.
+
+## 0.3.0 - Multi-tenant private pilot
+
+- Connect to an administrator-registered Workfront instance using your Adobe account.
+- Set up managed deletion subscriptions through the administrator onboarding flow.
+- Submit designs, upload new versions and recall approvals when authorized.
+- Restore remembered tenant connections and review confirmed deletion evidence before removing saved metadata.
+
+This private pilot targets the publisher's MultitenantStage backend. External-
+organization OAuth access still requires Adobe authorization; installing the
+private Express listing does not grant that access. Use test content only.
+The distribution build disables developer tools and source maps.
+
 ## 0.2.0 - Updated build
 
 - Submit new versions to existing Workfront documents with an Adobe OAuth connection.

@@ -31,8 +31,9 @@ import LoadingIndicator from "./LoadingIndicator";
 import SubscriptionHealth from "./SubscriptionHealth";
 import type { TenantSubscriptionStatus } from "../contracts/tenancy";
 import OrganizationDisabled from "./OrganizationDisabled";
-import { isOrganizationDisabled, onOrganizationDisabled, reportDisabledOrganization } from "../services/tenant-access";
+import { isOrganizationDisabled, isTenantNotConfigured, onOrganizationDisabled, reportDisabledOrganization } from "../services/tenant-access";
 import { forgetTenantBrowserReference } from "../services/session";
+import { startTiming, time } from "../services/timing";
 
 const legacyDeveloperTools = DEVELOPER_TOOLS_ENABLED && SERVICE_MODE === "singleTenant";
 
@@ -189,18 +190,25 @@ function ApprovalForm({ settings, sdk, onReconnect, onSessionExpiredChange, onRe
         setError("");
         setPreparation("validating");
         onSubmittingChange(true);
+        const groupId = crypto.randomUUID();
+        const timing = { groupId, format, scope };
+        const finishSubmission = startTiming("submission.total", timing);
+        let submissionError: unknown;
+        let submissionFailed = false;
+        let submissionIncomplete = false;
         try {
-            const admission = settings.tenantConnection ? await workfront.getTenantSubmissionContext() : undefined;
+            const admission = settings.tenantConnection
+                ? await time("submission.readiness", () => workfront.getTenantSubmissionContext(true), timing) : undefined;
             const receiptService = new DocumentReceipts(sdk);
-            const { context: receiptContext } = await receiptService.load();
-            const template = await approvals.getTemplate(templateId);
+            const { context: receiptContext } = await time("submission.load-receipts", () => receiptService.load(), timing);
+            const template = await time("submission.load-template", () => approvals.getTemplate(templateId), timing);
             setSubmittedTemplate(template);
             const batchId = crypto.randomUUID();
-            buildApprovalPaths(template, batchId);
+            await time("submission.validate-template", () => buildApprovalPaths(template, batchId), timing);
             setPreparation("exporting");
             const exportDescription = await express.describe(scope);
-            const files = await express.exportFiles(format, scope,
-                scope === "currentPage" ? exportDescription.pages.map(page => page.id) : undefined, admission?.upload);
+            const files = await time("submission.export", () => express.exportFiles(format, scope,
+                scope === "currentPage" ? exportDescription.pages.map(page => page.id) : undefined, admission?.upload), timing);
             const afterExport = await express.describe(scope);
             if (receiptContext.expressDocumentId !== await sdk.app.document.id() ||
                 exportDescription.pages.map(page => page.id).join("\0") !== afterExport.pages.map(page => page.id).join("\0")) {
@@ -218,12 +226,13 @@ function ApprovalForm({ settings, sdk, onReconnect, onSessionExpiredChange, onRe
                 onReceiptSaved();
             };
             if (settings.workfrontTokenType !== "Bearer") {
-                await submitFiles({ files, projectId: project.ID, template, workfront, approvals,
+                const submitted = await submitFiles({ files, projectId: project.ID, template, workfront, approvals,
                     onUpdate: setItems, onDocumentAttached: recordAttached });
+                submissionIncomplete = submitted.some(item => item.phase !== "submitted");
                 return;
             }
             const group: SubmissionGroup = {
-                id: crypto.randomUUID(), sourceDocumentId: receiptContext.expressDocumentId,
+                id: groupId, sourceDocumentId: receiptContext.expressDocumentId,
                 projectId: project.ID, projectName: project.name, format, scope,
                 pageCount: exportDescription.documentPageCount, revision: 0, files: []
             };
@@ -232,17 +241,21 @@ function ApprovalForm({ settings, sdk, onReconnect, onSessionExpiredChange, onRe
                 return file.pageId;
             }) : exportDescription.pages.map(page => page.id);
             const plan = planVersionUpdate(group, sourceIds);
-            await submitVersionGroup({
+            const submitted = await submitVersionGroup({
                 group, plan, files, templates: Object.fromEntries(plan.included.map(entry => [entry.artifactId, template])),
                 versions: new VersioningClient(settings), groups: new VersionGroups(sdk),
                 workfrontHost: settings.workfrontHost, tenantConnection: settings.tenantConnection,
-                workfront, approvals, onUpdate: setItems,
+                workfront, approvals, uploadConcurrency: admission?.upload.concurrency?.perUser, onUpdate: setItems,
                 onDocumentAttached: recordAttached
             });
+            submissionIncomplete = submitted.attempt?.state !== "completed";
             onReceiptSaved();
         } catch (error) {
+            submissionFailed = true;
+            submissionError = error;
             setError(errorMessage(error));
         } finally {
+            finishSubmission(submissionFailed ? "error" : submissionIncomplete ? "incomplete" : "success", submissionError);
             submissionLock.current = false;
             setBusy(false);
             onSubmittingChange(false);
@@ -385,6 +398,7 @@ export default function App({ addOnUISdk }: { addOnUISdk: AddOnSDKAPI }) {
     const [restoring, setRestoring] = useState(true);
     const [lastTenantHost, setLastTenantHost] = useState<string>();
     const [signInRequired, setSignInRequired] = useState(false);
+    const [newCustomer, setNewCustomer] = useState(false);
     const [connectionError, setConnectionError] = useState("");
     const [disconnecting, setDisconnecting] = useState(false);
     const [developerMode, setDeveloperMode] = useState(false);
@@ -401,6 +415,22 @@ export default function App({ addOnUISdk }: { addOnUISdk: AddOnSDKAPI }) {
         setSubmitting(false);
         setVersionBusy(false);
         setHealthBusy(false);
+        setNewCustomer(false);
+    }, []);
+    const showNewCustomer = useCallback(() => {
+        settingsRef.current = null;
+        disabledHostRef.current = undefined;
+        setSettings(null);
+        setDisabledHost(undefined);
+        setLastTenantHost(undefined);
+        setSignInRequired(false);
+        setConnectionExpired(false);
+        setConnectionError("");
+        setVersionOpen(false);
+        setUploadsAllowed(true);
+        setConfigurationProblem(false);
+        setHasSubmissions(false);
+        setNewCustomer(true);
     }, []);
     function handleDeveloperClick() {
         if (!legacyDeveloperTools) return;
@@ -422,7 +452,13 @@ export default function App({ addOnUISdk }: { addOnUISdk: AddOnSDKAPI }) {
         async function restore() {
             const storage = addOnUISdk.instance.clientStorage;
             if (SERVICE_MODE !== "multiTenant") return restoreRememberedSession(storage);
-            host = await rememberedTenantHost(storage);
+            const remembered = await rememberedTenantHost(storage);
+            if (cancelled) return null;
+            if (remembered === null) {
+                showNewCustomer();
+                return null;
+            }
+            host = remembered;
             if (!host || cancelled) return null;
             setLastTenantHost(host);
             setSignInRequired(true);
@@ -430,14 +466,22 @@ export default function App({ addOnUISdk }: { addOnUISdk: AddOnSDKAPI }) {
         }
         restore().then(value => {
             if (!cancelled && !disabledHostRef.current) setSettings(value);
-        }).catch(error => {
+        }).catch(async error => {
             if (cancelled) return;
             if (host && isOrganizationDisabled(error)) showDisabled(host);
+            else if (host && isTenantNotConfigured(error)) {
+                try {
+                    await forgetTenantBrowserReference(addOnUISdk.instance.clientStorage, host);
+                    if (!cancelled) showNewCustomer();
+                } catch (resetError) {
+                    if (!cancelled) setConnectionError(errorMessage(resetError));
+                }
+            }
             else setConnectionError(errorMessage(error));
         })
             .finally(() => { if (!cancelled) setRestoring(false); });
         return () => { cancelled = true; };
-    }, [addOnUISdk]);
+    }, [addOnUISdk, showDisabled, showNewCustomer]);
     useEffect(() => onOrganizationDisabled(rejected => {
         const current = settingsRef.current;
         if (SERVICE_MODE === "multiTenant" && current?.tenantConnection &&
@@ -447,10 +491,14 @@ export default function App({ addOnUISdk }: { addOnUISdk: AddOnSDKAPI }) {
             showDisabled(current.workfrontHost);
         }
     }), [showDisabled]);
-    async function leaveDisabled() {
+    async function leaveDisabled(accountDeleted: boolean) {
         const host = disabledHostRef.current;
         if (!host) return;
         await forgetTenantBrowserReference(addOnUISdk.instance.clientStorage, host);
+        if (accountDeleted) {
+            showNewCustomer();
+            return;
+        }
         disabledHostRef.current = undefined;
         setDisabledHost(undefined);
         setLastTenantHost(host);
@@ -503,11 +551,12 @@ export default function App({ addOnUISdk }: { addOnUISdk: AddOnSDKAPI }) {
                 onReceiptSaved={() => setReceiptRevision(value => value + 1)} /> : null :
                 <ConnectionSettings sdk={addOnUISdk} developerMode={legacyDeveloperTools && developerMode}
                     initialHost={lastTenantHost} signInRequired={signInRequired}
+                    newCustomer={newCustomer} onUnregistered={showNewCustomer}
                     onDisabled={showDisabled}
                     onConnect={value => {
                         if (!disabledHostRef.current) {
                             settingsRef.current = value;
-                            setConnectionError(""); setConnectionExpired(false); setUploadsAllowed(true); setConfigurationProblem(false); setSettings(value);
+                            setConnectionError(""); setConnectionExpired(false); setUploadsAllowed(true); setConfigurationProblem(false); setNewCustomer(false); setSettings(value);
                         }
                     }} />}
     </>;
@@ -536,6 +585,7 @@ export default function App({ addOnUISdk }: { addOnUISdk: AddOnSDKAPI }) {
                 {disconnecting ? "Disconnecting..." : "Forget saved connection"}
             </Button>}
             {disabledHost ? <OrganizationDisabled key={disabledHost} host={disabledHost} oauth={addOnUISdk.app.oauth}
+                onAccountDeleted={() => forgetTenantBrowserReference(addOnUISdk.instance.clientStorage, disabledHost)}
                 onLeave={leaveDisabled} /> : settings?.tenantConnection ? <SubscriptionHealth
                 key={`${settings.tenantConnection.tenantId}/${settings.tenantConnection.connectionId}`}
                 settings={settings} oauth={addOnUISdk.app.oauth} disabled={submitting || versionBusy || disconnecting}

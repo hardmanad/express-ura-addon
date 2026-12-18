@@ -3,6 +3,7 @@ import type { ConnectionSettings } from "../config";
 import { IntegrationError, requestJson } from "./http";
 import { ensureSessionAccess } from "./session";
 import { reportDisabledOrganization } from "./tenant-access";
+import { time, timingFields } from "./timing";
 
 export function assertTenantBinding(settings: ConnectionSettings,
     data: { tenantId: string; connectionId: string; workfrontHost: string; imsOrgId: string }) {
@@ -20,26 +21,29 @@ export async function requestProxy<T>(
     schema: z.ZodType<T>,
     options: { signal?: AbortSignal; workfrontToken?: boolean; timeoutMs?: number } = {}
 ): Promise<T> {
-    try {
-        settings = await ensureSessionAccess(settings);
-        if (settings.oauthExpiresAt !== undefined && settings.oauthExpiresAt <= Date.now()) {
-            throw new IntegrationError(
-                "Your Adobe session has expired. Sign in again to continue.", "AUTHENTICATION_EXPIRED"
-            );
+    const timing = timingFields(body);
+    return time("proxy.total", async () => {
+        try {
+            settings = await time("session.access", () => ensureSessionAccess(settings), timing);
+            if (settings.oauthExpiresAt !== undefined && settings.oauthExpiresAt <= Date.now()) {
+                throw new IntegrationError(
+                    "Your Adobe session has expired. Sign in again to continue.", "AUTHENTICATION_EXPIRED"
+                );
+            }
+            return await time("proxy.roundtrip", () => requestJson(url, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    Authorization: `Bearer ${settings.invocationToken}`,
+                    "x-gw-ims-org-id": settings.imsOrgId,
+                    ...(options.workfrontToken === false ? {} : { "X-Workfront-Access-Token": settings.workfrontToken })
+                },
+                body: JSON.stringify(body),
+                signal: options.signal
+            }, schema, options.timeoutMs), timing);
+        } catch (error) {
+            reportDisabledOrganization(error, settings);
+            throw error;
         }
-        return await requestJson(url, {
-            method: "POST",
-            headers: {
-                "Content-Type": "application/json",
-                Authorization: `Bearer ${settings.invocationToken}`,
-                "x-gw-ims-org-id": settings.imsOrgId,
-                ...(options.workfrontToken === false ? {} : { "X-Workfront-Access-Token": settings.workfrontToken })
-            },
-            body: JSON.stringify(body),
-            signal: options.signal
-        }, schema, options.timeoutMs);
-    } catch (error) {
-        reportDisabledOrganization(error, settings);
-        throw error;
-    }
+    }, timing);
 }

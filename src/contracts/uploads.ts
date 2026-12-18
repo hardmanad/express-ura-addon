@@ -1,6 +1,15 @@
 import { z } from "zod";
 
 const id = z.string().min(1);
+export const inlineUploadSchema = z.object({
+    submissionId: z.string().uuid(),
+    uploadId: z.string().uuid(),
+    jobId: z.string().uuid(),
+    document: z.object({
+        ID: z.string().regex(/^[a-fA-F0-9]{32}$/), name: z.string(),
+        currentVersionID: z.string().regex(/^[a-fA-F0-9]{32}$/)
+    }).strict()
+}).strict();
 export const preparedUploadSchema = z.object({
     uploadId: id,
     fileName: z.string(),
@@ -39,7 +48,13 @@ const failedJobSchema = jobSchema.extend({
 });
 export const uploadStatusSchema = z.union([
     jobSchema.extend({ state: z.enum(["queued", "uploading"]) }),
-    jobSchema.extend({ state: z.literal("completed"), handle: id }),
+    jobSchema.extend({
+        state: z.literal("completed"), handle: id,
+        document: z.object({
+            ID: z.string().regex(/^[a-fA-F0-9]{32}$/), name: z.string(),
+            currentVersionID: z.string().regex(/^[a-fA-F0-9]{32}$/)
+        }).strict().optional()
+    }),
     failedJobSchema
 ]);
 export interface UploadReference {

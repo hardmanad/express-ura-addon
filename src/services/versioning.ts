@@ -1,10 +1,12 @@
 import { z } from "zod";
 import type { ConnectionSettings } from "../config";
 import {
-    submissionGroupSchema, versionContextSchema, type SubmissionGroup
+    submissionGroupSchema, versionContextSchema, type SubmissionGroup, type GroupReference
 } from "../contracts/versioning";
+import type { SubmissionReceipt } from "../contracts/receipts";
 import { IntegrationError } from "./http";
 import { assertTenantBinding, requestProxy } from "./proxy";
+import { time } from "./timing";
 
 export const attachedVersionSchema = z.object({
     ID: z.string().min(1), currentVersionID: z.string().min(1), name: z.string()
@@ -32,6 +34,32 @@ export class VersioningClient {
     async context(documentId: string) {
         const value = await this.call({ operation: "getVersionContext", documentId }, versionContextSchema);
         if (value.documentId !== documentId) throw new IntegrationError("A different Workfront document was returned.", "INVALID_RESPONSE");
+        return value;
+    }
+
+    private associationInput(reference: GroupReference, receipt: SubmissionReceipt) {
+        if (!this.settings.tenantConnection || this.settings.workfrontTokenType !== "Bearer" || !reference.tenantConnection) {
+            throw new IntegrationError("A registered individual Workfront connection is required.", "RECONNECTION_ACCOUNT_MISMATCH");
+        }
+        return { workfrontHost: reference.workfrontHost, previousConnection: reference.tenantConnection,
+            groupId: reference.id, submissionId: receipt.submissionId, documentId: receipt.documentId,
+            documentVersionId: receipt.documentVersionId };
+    }
+
+    async inspectAssociation(reference: GroupReference, receipt: SubmissionReceipt) {
+        const value = await this.call({ operation: "inspectDocumentAssociation", ...this.associationInput(reference, receipt) },
+            z.object({ context: versionContextSchema }).strict());
+        if (value.context.documentId !== receipt.documentId) throw new IntegrationError("A different document was returned.", "INVALID_RESPONSE");
+        return value.context;
+    }
+
+    async reconnectAssociation(reference: GroupReference, receipt: SubmissionReceipt, expectedVersionId: string) {
+        const value = await this.call({ operation: "reconnectDocumentAssociation",
+            ...this.associationInput(reference, receipt), expectedVersionId },
+        z.object({ context: versionContextSchema, submissionId: z.string().uuid(), groupId: z.string().uuid() }).strict());
+        if (value.context.documentId !== receipt.documentId || value.context.documentVersionId !== expectedVersionId) {
+            throw new IntegrationError("The reconnected document/version did not match the reviewed document.", "INVALID_RESPONSE");
+        }
         return value;
     }
 
@@ -63,9 +91,9 @@ export class VersioningClient {
     }
 
     async saveGroup(group: SubmissionGroup) {
-        const value = await this.call({
+        const value = await time("submission.save-progress", () => this.call({
             operation: "saveSubmissionGroup", groupId: group.id, expectedRevision: group.revision, group
-        }, submissionGroupSchema);
+        }, submissionGroupSchema), { groupId: group.id });
         if (value.id !== group.id || value.revision !== group.revision + 1) {
             throw new IntegrationError("Submission progress could not be confirmed.", "INVALID_RESPONSE", true);
         }

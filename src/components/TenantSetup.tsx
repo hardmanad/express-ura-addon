@@ -3,15 +3,14 @@ import { Button } from "@swc-react/button";
 import type { AddOnSDKAPI, ClientStorage } from "@adobe/ccweb-add-on-sdk-types/iframe-ui";
 import type { ConnectionSettings } from "../config";
 import {
-    beginTenantSetup, registerTenantConnection, connectRegisteredTenant, workfrontHostFromSubdomain, WORKFRONT_PRODUCTION_SUFFIX,
-    provisionTenantSubscriptions,
+    connectRegisteredTenant, connectTenantOrganization, workfrontHostFromSubdomain, WORKFRONT_PRODUCTION_SUFFIX,
     type TenantSetupReport, type TenantConnectionReport, type TenantSubscriptionReport
 } from "../services/tenant-setup";
-import { startRememberedTenantSession, disconnectRememberedTenantSession } from "../services/session";
+import { startRememberedTenantSession, disconnectRememberedTenantSession, forgetTenantBrowserReference } from "../services/session";
 import { errorMessage, IntegrationError } from "../services/http";
 import type { ApprovalTemplate, TemplateSummary } from "../contracts/approvals";
 import LoadingIndicator from "./LoadingIndicator";
-import { isOrganizationDisabled } from "../services/tenant-access";
+import { isOrganizationDisabled, isTenantNotConfigured } from "../services/tenant-access";
 
 export function TenantSetupFailure({ error }: { error: unknown }) {
     const code = error instanceof IntegrationError && /^[A-Z][A-Z0-9_]{0,63}$/.test(error.code) ? error.code : undefined;
@@ -88,7 +87,7 @@ export function TenantTemplateResults({ templates, template, busy, onSelect }: {
     </section>;
 }
 
-export default function TenantSetup({ oauth, storage, busy, runLocked, onConnect, initialHost, signInRequired = false, onDisabled }: {
+export default function TenantSetup({ oauth, storage, busy, runLocked, onConnect, initialHost, signInRequired = false, onDisabled, newCustomer = false, onUnregistered }: {
     oauth: Pick<AddOnSDKAPI["app"]["oauth"], "authorize">;
     storage?: ClientStorage;
     busy: boolean;
@@ -97,53 +96,26 @@ export default function TenantSetup({ oauth, storage, busy, runLocked, onConnect
     initialHost?: string;
     signInRequired?: boolean;
     onDisabled?: (host: string) => void;
+    newCustomer?: boolean;
+    onUnregistered?: () => void;
 }) {
     const [subdomain, setSubdomain] = useState(initialHost?.split(".")[0] ?? "");
-    const [report, setReport] = useState<TenantSetupReport>();
-    const [registration, setRegistration] = useState<TenantConnectionReport>();
     const [remember, setRemember] = useState(true);
-    const [subscriptions, setSubscriptions] = useState<TenantSubscriptionReport>();
     const [error, setError] = useState<unknown>();
-    const failed = (error: unknown) => {
-        if (isOrganizationDisabled(error) && onDisabled) {
+    const [mode, setMode] = useState<"signIn" | "setup" | "adminRequired">("signIn");
+    const failed = async (error: unknown) => {
+        const adminRequired = error instanceof IntegrationError &&
+            (error.code === "TENANT_SETUP_ADMIN_REQUIRED" || error.code === "WORKFRONT_ADMIN_REQUIRED");
+        if (isTenantNotConfigured(error) || adminRequired) {
+            try {
+                if (storage) await forgetTenantBrowserReference(storage, workfrontHostFromSubdomain(subdomain));
+                setError(undefined);
+                setMode(adminRequired ? "adminRequired" : "setup");
+                onUnregistered?.();
+            } catch (resetError) { setError(resetError); }
+        } else if (isOrganizationDisabled(error) && onDisabled) {
             onDisabled(workfrontHostFromSubdomain(subdomain));
         } else setError(error);
-    };
-    const check = async () => {
-        try {
-            await runLocked(async () => {
-                setReport(undefined);
-                setRegistration(undefined);
-                setSubscriptions(undefined);
-                setError("");
-                setReport(await beginTenantSetup(oauth, workfrontHostFromSubdomain(subdomain)));
-            });
-        } catch (error) {
-            failed(error);
-        }
-    };
-    const register = async () => {
-        try {
-            await runLocked(async () => {
-                setError("");
-                setRegistration(undefined);
-                setSubscriptions(undefined);
-                setRegistration(await registerTenantConnection(oauth, workfrontHostFromSubdomain(subdomain)));
-            });
-        } catch (error) {
-            failed(error);
-        }
-    };
-    const provision = async () => {
-        try {
-            await runLocked(async () => {
-                setError("");
-                setSubscriptions(undefined);
-                setSubscriptions(await provisionTenantSubscriptions(oauth, workfrontHostFromSubdomain(subdomain)));
-            });
-        } catch (error) {
-            failed(error);
-        }
     };
     const connect = async () => {
         try {
@@ -153,22 +125,29 @@ export default function TenantSetup({ oauth, storage, busy, runLocked, onConnect
                 let connected: ConnectionSettings;
                 if (remember) {
                     if (!storage) throw new Error("Express browser storage is unavailable. Uncheck Remember this registered-instance account to sign in for this panel only.");
-                    connected = await startRememberedTenantSession(oauth, storage, host);
+                    connected = mode === "setup" ?
+                        await startRememberedTenantSession(oauth, storage, host, { setupOrganization: true }) :
+                        await startRememberedTenantSession(oauth, storage, host);
                 } else {
                     if (storage) await disconnectRememberedTenantSession(storage, host);
-                    connected = (await connectRegisteredTenant(oauth, host)).settings;
+                    connected = (await (mode === "setup" ? connectTenantOrganization(oauth, host) :
+                        connectRegisteredTenant(oauth, host))).settings;
                 }
                 onConnect(connected);
             });
         } catch (error) {
-            failed(error);
+            await failed(error);
         }
     };
     return <section className="form-section" aria-labelledby="tenant-connection-heading">
-        <h2 id="tenant-connection-heading">Connect your Workfront instance</h2>
+        <h2 id="tenant-connection-heading">{mode === "setup" ? "Connect your organization" :
+            mode === "adminRequired" ? "Contact your administrator" : "Connect your Workfront instance"}</h2>
+        {mode === "signIn" && <>
         <p>Sign in with the Adobe account you use for Workfront. Administrator rights are not required
             after your instance has been set up.</p>
-        {signInRequired && <p role="status">It's time to sign in again. Sign in to renew your Workfront connection.</p>}
+        {newCustomer ? <p role="status">Start with new customer setup. Sign in to check your organization
+            and administrator access.</p> : signInRequired &&
+            <p role="status">It's time to sign in again. Sign in to renew your Workfront connection.</p>}
         <label htmlFor="tenant-workfront-host">Workfront customer subdomain</label>
         <p id="tenant-workfront-help" className="hint">Enter your customer subdomain for Workfront.</p>
         <p id="tenant-workfront-example" className="hint">Example: company.my.workfront.adobe.com.
@@ -178,12 +157,21 @@ export default function TenantSetup({ oauth, storage, busy, runLocked, onConnect
                 maxLength={63} autoCapitalize="none" autoComplete="off" spellCheck={false}
                 aria-describedby="tenant-workfront-help tenant-workfront-example tenant-workfront-suffix"
                 onChange={event => {
-                    setSubdomain(event.target.value); setReport(undefined); setRegistration(undefined);
-                    setSubscriptions(undefined);
-                    setError("");
+                    setSubdomain(event.target.value); setError("");
                 }} />
             <span id="tenant-workfront-suffix">{WORKFRONT_PRODUCTION_SUFFIX}</span>
         </div>
+        </>}
+        {mode !== "signIn" && <>
+            <p className="connection-instance">{workfrontHostFromSubdomain(subdomain)}</p>
+            <p role="status">{mode === "setup" ?
+                "Your organization is not connected. A Workfront system administrator can connect it for everyone in your organization." :
+                "Your organization is not connected. Contact your Workfront system administrator to connect it, then sign in again."}</p>
+            {mode === "setup" && <p>Connect organization registers the instance and configures its deletion
+                subscriptions. No Express files or Workfront documents are changed. A fresh administrator
+                sign-in is required.</p>}
+        </>}
+        {mode !== "adminRequired" && <>
         <label className="remember-connection">
             <input type="checkbox" checked={remember} disabled={busy} onChange={event => setRemember(event.target.checked)} />
             <span>Remember this registered-instance account for up to 30 days</span>
@@ -191,35 +179,17 @@ export default function TenantSetup({ oauth, storage, busy, runLocked, onConnect
         <p className="hint">Use a trusted browser. Refresh tokens stay encrypted on the publisher backend.
             This add-on reconnects automatically for up to 30 days using your saved Adobe account,
             which may differ from your current Express account.</p>
-        <Button type="button" variant="accent" disabled={busy || !subdomain.trim()} onClick={connect}>
-            {signInRequired ? "Sign in again" : "Sign in to registered instance"}
-        </Button>
-        {busy && <LoadingIndicator label="Connecting to Workfront..." />}
-        {error !== undefined && error !== "" && <TenantSetupFailure error={error} />}
-        <details className="technical-details">
-        <summary>Set up a new Workfront instance (administrator only)</summary>
-        <p>A Workfront System Administrator must register the instance and configure its deletion subscriptions
-            before users can submit. Setup does not create, upload or delete documents.</p>
-        <Button type="button" variant="secondary" disabled={busy || !subdomain.trim()} onClick={check}>
-            Sign in and check administrator setup
-        </Button>
-        {report && !registration && <>
-            <p>Register this instance for your organization. Registration is shared.
-                A fresh administrator sign-in is required.</p>
-            <Button type="button" variant="secondary" disabled={busy} onClick={register}>
-                Register this Workfront connection
-            </Button>
         </>}
-        {report && !registration && <TenantSetupResults report={report} />}
-        {registration && <TenantRegistrationResults report={registration} />}
-        <h3>Deletion subscription setup</h3>
-        <p>After registration, authorize Document and Document Version deletion subscriptions.
-            This changes subscription configuration, not documents. A fresh administrator sign-in is required;
-            no administrator token is saved.</p>
-        <Button type="button" variant="secondary" disabled={busy || !subdomain.trim()} onClick={provision}>
-            Sign in and set up deletion subscriptions
-        </Button>
-        {subscriptions && <TenantSubscriptionResults report={subscriptions} />}
-        </details>
+        <div className="receipt-actions">
+        {mode !== "adminRequired" && <Button type="button" variant="accent" disabled={busy || !subdomain.trim()} onClick={connect}>
+            {mode === "setup" ? "Connect organization" :
+                signInRequired && !newCustomer ? "Sign in again" : "Sign in to registered instance"}
+        </Button>}
+        {mode !== "signIn" && <Button type="button" variant="secondary" disabled={busy} onClick={() => {
+            setMode("signIn"); setError("");
+        }}>Change instance or account</Button>}
+        </div>
+        {busy && <LoadingIndicator label={mode === "setup" ? "Connecting your organization..." : "Connecting to Workfront..."} />}
+        {error !== undefined && error !== "" && <TenantSetupFailure error={error} />}
     </section>;
 }

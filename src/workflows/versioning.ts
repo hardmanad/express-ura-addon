@@ -9,6 +9,7 @@ import type { WorkfrontClient } from "../services/workfront";
 import { approveAttachedDocument, type SubmissionItem } from "./submit";
 import { buildApprovalPaths } from "./approval-paths";
 import type { ConnectionSettings } from "../config";
+import { startTiming, time } from "../services/timing";
 
 export interface VersionPlanItem {
     artifactId: string;
@@ -122,6 +123,7 @@ interface VersionOptions {
     groups: Pick<VersionGroups, "remember">;
     workfrontHost: string;
     tenantConnection?: ConnectionSettings["tenantConnection"];
+    uploadConcurrency?: number;
     workfront: Pick<WorkfrontClient, "uploadDocument">;
     approvals: Pick<ApprovalProxyClient, "createApproval" | "getApproval">;
     onUpdate: (items: SubmissionItem[]) => void;
@@ -136,6 +138,7 @@ function uploadEntries(group: SubmissionGroup, plan: VersionOptions["plan"]) {
 }
 
 async function validateUpdate(options: VersionOptions, group: SubmissionGroup) {
+    concurrencyLimit(options.uploadConcurrency);
     for (const entry of options.plan.included) {
         buildApprovalPaths(options.templates[entry.artifactId]!, crypto.randomUUID());
     }
@@ -146,6 +149,11 @@ async function validateUpdate(options: VersionOptions, group: SubmissionGroup) {
             throw new Error(context.blockedReason ?? "A target version changed. Refresh and review the update.");
         }
     }
+}
+
+function concurrencyLimit(value = 1) {
+    if (!Number.isInteger(value) || value < 1 || value > 50) throw new Error("Upload concurrency must be an integer between 1 and 50.");
+    return value;
 }
 
 export async function submitVersionGroup(options: VersionOptions): Promise<SubmissionGroup> {
@@ -163,11 +171,16 @@ export async function submitVersionGroup(options: VersionOptions): Promise<Submi
             artifactId: options.plan.included[index]!.artifactId, submissionId: item.submissionId,
             fileName: item.fileName,
             ...(options.plan.included[index]!.pageId ? { pageId: options.plan.included[index]!.pageId } : {}),
-            templateId: options.templates[options.plan.included[index]!.artifactId]!.templateId, state: "pending"
+            templateId: options.templates[options.plan.included[index]!.artifactId]!.templateId,
+            state: options.tenantConnection && index < concurrencyLimit(options.uploadConcurrency) ? "uploading" : "pending"
         })) }
     });
     await options.groups.remember(group, options.workfrontHost, options.tenantConnection);
-    return runVersionGroup(options, group);
+    const result = await runVersionGroup(options, group);
+    if (options.tenantConnection && result.attempt?.state === "completed") {
+        await options.groups.remember(result, options.workfrontHost, options.tenantConnection);
+    }
+    return result;
 }
 
 function fileFor(options: VersionOptions, entry: VersionPlanItem, index: number) {
@@ -183,6 +196,7 @@ export async function resumeVersionGroup(options: Omit<VersionOptions, "plan" | 
 }): Promise<SubmissionGroup> {
     let group = options.group;
     if (!group.attempt || group.attempt.state === "completed") throw new Error("There is no unfinished update.");
+    if (options.tenantConnection) await options.groups.remember(group, options.workfrontHost, options.tenantConnection);
     for (const entry of group.attempt.items) {
         if (entry.state === "pending" || entry.state === "submitted") continue;
         let operation;
@@ -224,12 +238,18 @@ export async function resumeVersionGroup(options: Omit<VersionOptions, "plan" | 
     pending.forEach((entry, index) => fileFor(next, entry, index));
     await validateUpdate(next, group);
     group = await options.versions.saveGroup({ ...group, attempt: { ...group.attempt!, state: "running" } });
-    return runVersionGroup(next, group);
+    const result = await runVersionGroup(next, group);
+    if (options.tenantConnection && result.attempt?.state === "completed") {
+        await options.groups.remember(result, options.workfrontHost, options.tenantConnection);
+    }
+    return result;
 }
 
 async function runVersionGroup(options: VersionOptions, initial: SubmissionGroup): Promise<SubmissionGroup> {
     let group = initial;
-    const pending = uploadEntries(group, options.plan);
+    const pending = options.tenantConnection ? options.plan.included.filter(entry =>
+        !["attached", "submitted"].includes(group.attempt!.items.find(item => item.artifactId === entry.artifactId)!.state))
+        : uploadEntries(group, options.plan);
     const previouslyAttached = new Set(initial.attempt!.items.filter(entry => entry.state === "attached").map(entry => entry.submissionId));
     const items: SubmissionItem[] = group.attempt!.items.map(entry => {
         const file = group.files.find(file => file.submissionId === entry.submissionId);
@@ -240,6 +260,14 @@ async function runVersionGroup(options: VersionOptions, initial: SubmissionGroup
         };
     });
     const publish = () => options.onUpdate(items.map(item => ({ ...item })));
+    const completedGroup = (value: SubmissionGroup): SubmissionGroup => ({
+        ...value,
+        files: options.plan.included.map(entry => value.files.find(file => file.artifactId === entry.artifactId)!),
+        excluded: [...(value.excluded ?? []), ...options.plan.removed].filter((file, index, history) =>
+            !options.plan.included.some(entry => entry.artifactId === file.artifactId) &&
+            history.findIndex(other => other.artifactId === file.artifactId) === index),
+        attempt: { ...value.attempt!, state: "completed" }
+    });
     async function saveFailure(item: SubmissionItem, error: unknown, failedPhase: "uploading" | "requesting", approvalRequested = false) {
         item.failedPhase = item.phase === "waiting" ? "waiting" : failedPhase;
         item.phase = error instanceof IntegrationError && error.reconciliationRequired ? "unknown" : "failed";
@@ -247,98 +275,180 @@ async function runVersionGroup(options: VersionOptions, initial: SubmissionGroup
         item.failureCode = error instanceof IntegrationError ? error.code : undefined;
         item.requestId = error instanceof IntegrationError ? error.requestId : undefined;
         publish();
+        group = {
+            ...group, attempt: { ...group.attempt!, state: "partial", items: group.attempt!.items.map(saved =>
+                saved.submissionId !== item.submissionId ? saved : item.document
+                    ? { ...saved, state: "attached", approvalUncertain: approvalRequested
+                        ? !(error instanceof IntegrationError) || error.reconciliationRequired : saved.approvalUncertain }
+                    : { ...saved, state: item.phase === "unknown" ? "unknown" : "failed" }) }
+        };
         try {
-            group = await options.versions.saveGroup({
-                ...group, attempt: { ...group.attempt!, state: "partial", items: group.attempt!.items.map(saved =>
-                    saved.submissionId !== item.submissionId ? saved : item.document
-                        ? { ...saved, state: "attached", approvalUncertain: approvalRequested
-                            ? !(error instanceof IntegrationError) || error.reconciliationRequired : saved.approvalUncertain }
-                        : { ...saved, state: item.phase === "unknown" ? "unknown" : "failed" }) }
-            });
+            group = await options.versions.saveGroup(group);
         } catch (progressError) {
             item.receiptWarning = `Saved progress also needs checking. ${errorMessage(progressError)}`;
             publish();
         }
         return group;
     }
+    async function requestApproval(index: number, beforeCreate: () => Promise<void>) {
+        const item = items[index]!;
+        const template = options.templates[options.plan.included[index]!.artifactId]!;
+        if (!item.document) throw new Error("The confirmed Workfront version is missing.");
+        item.phase = "requesting";
+        publish();
+        const existing = previouslyAttached.has(item.submissionId) ? await options.approvals.getApproval(item.document.currentVersionID) : undefined;
+        if (existing?.approvalExists) {
+            if (existing.templateId !== template.templateId) throw new Error("A different approval workflow now exists. It was not changed.");
+            item.phase = "submitted";
+            return;
+        }
+        if (group.attempt!.items[index]!.approvalUncertain) throw new IntegrationError(
+            "The earlier approval outcome is still unknown. No approval request was repeated.", "APPROVAL_OUTCOME_UNKNOWN", true);
+        await beforeCreate();
+        await approveAttachedDocument(item, template, options.approvals, publish);
+    }
     publish();
-    for (const [index, item] of items.entries()) {
-        const entry = options.plan.included[index]!;
+    type UploadOutcome = { index: number; finish: ReturnType<typeof startTiming> } & (
+        { ok: true; document: NonNullable<SubmissionItem["document"]> } | { ok: false; error: unknown }
+    );
+    const active = new Map<number, Promise<UploadOutcome>>();
+    type ApprovalOutcome = { kind: "approval"; index: number; approvalRequested: boolean } & (
+        { ok: true } | { ok: false; error: unknown }
+    );
+    const activeApprovals = new Map<number, Promise<ApprovalOutcome>>();
+    const approvalQueue = options.tenantConnection ? items.flatMap((item, index) =>
+        group.attempt!.items[index]!.state === "attached" ? [index] : []) : [];
+    const limit = concurrencyLimit(options.uploadConcurrency);
+    let nextIndex = 0;
+    let stopped = false;
+    // Only this coordinator writes checkpoints and receipts; provider requests return outcomes.
+    while (active.size || activeApprovals.size || (!stopped && (nextIndex < items.length || approvalQueue.length))) {
+        while (!stopped && activeApprovals.size < 2 && approvalQueue.length) {
+            const index = approvalQueue.shift()!;
+            let approvalRequested = false;
+            activeApprovals.set(index, requestApproval(index, async () => { approvalRequested = true; }).then(
+                (): ApprovalOutcome => ({ kind: "approval", index, approvalRequested, ok: true }),
+                (error: unknown): ApprovalOutcome => {
+                    stopped = true;
+                    return { kind: "approval", index, approvalRequested, ok: false, error };
+                }
+            ));
+        }
+        while (!stopped && active.size < limit && nextIndex < items.length) {
+            const index = nextIndex++;
+            const item = items[index]!;
+            const entry = options.plan.included[index]!;
+            const savedItem = group.attempt!.items[index]!;
+            if (savedItem.state === "submitted" || savedItem.state === "attached") continue;
+            const timing = { groupId: group.id, submissionId: item.submissionId };
+            const finish = startTiming("submission.file-upload-stage", timing);
+            try {
+                if (!options.tenantConnection || savedItem.state !== "uploading") {
+                    group = await options.versions.saveGroup({
+                        ...group, attempt: { ...group.attempt!, items: group.attempt!.items.map(saved =>
+                            saved.submissionId === item.submissionId ? { ...saved, state: "uploading" } : saved) }
+                    });
+                }
+                if (stopped) {
+                    if (options.tenantConnection) group = { ...group, attempt: { ...group.attempt!, items: group.attempt!.items.map(saved =>
+                        saved.submissionId === item.submissionId ? { ...saved, state: "pending" } : saved) } };
+                    break;
+                }
+                item.phase = "uploading";
+                publish();
+                const file = fileFor(options, entry, pending.findIndex(value => value.artifactId === entry.artifactId));
+                const upload = time("upload.total", () => options.workfront.uploadDocument(group.projectId, file.blob, item.fileName, {
+                    submissionId: item.submissionId, operationId: item.submissionId,
+                    ...(entry.previous ? { target: { documentId: entry.previous.documentId, documentVersionId: entry.previous.documentVersionId } } : {}),
+                    onUpdate: upload => { item.upload = upload; publish(); }
+                }), { ...timing, sizeBytes: file.blob.size });
+                active.set(index, upload.then(
+                    (document): UploadOutcome => ({ index, finish, ok: true, document }),
+                    (error: unknown): UploadOutcome => { stopped = true; return { index, finish, ok: false, error }; }
+                ));
+            } catch (error) {
+                stopped = true;
+                finish("error", error);
+                await saveFailure(item, error, "uploading");
+            }
+        }
+        if (!active.size && !activeApprovals.size) break;
+        const outcome = await Promise.race([...active.values(), ...activeApprovals.values()]);
+        if ("kind" in outcome) {
+            activeApprovals.delete(outcome.index);
+            const item = items[outcome.index]!;
+            if (outcome.ok) {
+                group = { ...group, attempt: { ...group.attempt!, items: group.attempt!.items.map(saved =>
+                    saved.submissionId === item.submissionId ? { ...saved, state: "submitted", approvalUncertain: false } : saved) } };
+                publish();
+            } else {
+                await saveFailure(item, outcome.error, "requesting", outcome.approvalRequested);
+            }
+            continue;
+        }
+        active.delete(outcome.index);
+        const item = items[outcome.index]!;
+        const entry = options.plan.included[outcome.index]!;
         const template = options.templates[entry.artifactId]!;
-        const savedItem = group.attempt!.items[index]!;
-        if (savedItem.state === "submitted" || savedItem.state === "attached") continue;
         try {
-            group = await options.versions.saveGroup({
-                ...group, attempt: { ...group.attempt!, items: group.attempt!.items.map(saved =>
-                    saved.submissionId === item.submissionId ? { ...saved, state: "uploading" } : saved) }
-            });
-            item.phase = "uploading";
-            publish();
-            const file = fileFor(options, entry, pending.findIndex(value => value.artifactId === entry.artifactId));
-            item.document = await options.workfront.uploadDocument(group.projectId, file.blob, item.fileName, {
-                submissionId: item.submissionId, operationId: item.submissionId,
-                ...(entry.previous ? { target: { documentId: entry.previous.documentId, documentVersionId: entry.previous.documentVersionId } } : {}),
-                onUpdate: upload => { item.upload = upload; publish(); }
-            });
+            if (!outcome.ok) throw outcome.error;
+            item.document = outcome.document;
             const confirmed: GroupFile = {
                 artifactId: entry.artifactId, ...(entry.pageId ? { pageId: entry.pageId } : {}),
                 documentId: item.document.ID, documentVersionId: item.document.currentVersionID,
                 fileName: item.fileName, templateId: template.templateId, submissionId: item.submissionId
             };
             const attempt = group.attempt!;
-            group = await options.versions.saveGroup({
+            const attached: SubmissionGroup = {
                 ...group, files: [...group.files.filter(file => file.artifactId !== entry.artifactId), confirmed],
                 attempt: { ...attempt, items: attempt.items.map(saved => saved.submissionId === item.submissionId
                     ? { ...saved, state: "attached", documentId: confirmed.documentId, documentVersionId: confirmed.documentVersionId } : saved) }
-            });
+            };
+            group = options.tenantConnection ? attached : await options.versions.saveGroup(attached);
             try { await options.onDocumentAttached(item); } catch (error) {
                 item.receiptWarning = `Version attached, but its Express receipt could not be saved. ${errorMessage(error)}`;
             }
             item.phase = "attached";
+            if (options.tenantConnection) approvalQueue.push(outcome.index);
             publish();
+            outcome.finish("success");
         } catch (error) {
-            return saveFailure(item, error, "uploading");
+            stopped = true;
+            outcome.finish("error", error);
+            await saveFailure(item, error, "uploading");
         }
     }
+    if (options.tenantConnection) {
+        try {
+            return await options.versions.saveGroup(stopped
+                ? { ...group, attempt: { ...group.attempt!, state: "partial" } } : completedGroup(group));
+        } catch (error) {
+            return saveFailure(items.at(-1)!, error, "requesting", !stopped);
+        }
+    }
+    if (stopped) return group;
     for (const [index, item] of items.entries()) {
-        const entry = options.plan.included[index]!;
-        const template = options.templates[entry.artifactId]!;
         const savedItem = group.attempt!.items[index]!;
         if (savedItem.state === "submitted") continue;
         let approvalRequested = false;
         try {
-            if (!item.document) throw new Error("The confirmed Workfront version is missing.");
-            item.phase = "requesting";
-            publish();
-            const existing = previouslyAttached.has(item.submissionId) ? await options.approvals.getApproval(item.document.currentVersionID) : undefined;
-            if (existing?.approvalExists) {
-                if (existing.templateId !== template.templateId) throw new Error("A different approval workflow now exists. It was not changed.");
-                item.phase = "submitted";
-            } else {
-                if (savedItem.approvalUncertain) throw new IntegrationError(
-                    "The earlier approval outcome is still unknown. No approval request was repeated.", "APPROVAL_OUTCOME_UNKNOWN", true);
+            await requestApproval(index, async () => {
                 group = await options.versions.saveGroup({
                     ...group, attempt: { ...group.attempt!, items: group.attempt!.items.map(saved =>
                         saved.submissionId === item.submissionId ? { ...saved, approvalUncertain: true } : saved) }
                 });
                 approvalRequested = true;
-                await approveAttachedDocument(item, template, options.approvals, publish);
-            }
-            group = await options.versions.saveGroup({
+            });
+            const submitted: SubmissionGroup = {
                 ...group, attempt: { ...group.attempt!, items: group.attempt!.items.map(saved =>
                     saved.submissionId === item.submissionId ? { ...saved, state: "submitted", approvalUncertain: false } : saved) }
-            });
+            };
+            const complete = submitted.attempt!.items.every(saved => saved.state === "submitted");
+            group = await options.versions.saveGroup(complete ? completedGroup(submitted) : submitted);
         } catch (error) {
             return saveFailure(item, error, "requesting", approvalRequested);
         }
         publish();
     }
-    return options.versions.saveGroup({
-        ...group,
-        files: options.plan.included.map(entry => group.files.find(file => file.artifactId === entry.artifactId)!),
-        excluded: [...(group.excluded ?? []), ...options.plan.removed].filter((file, index, history) =>
-            !options.plan.included.some(entry => entry.artifactId === file.artifactId) &&
-            history.findIndex(other => other.artifactId === file.artifactId) === index),
-        attempt: { ...group.attempt!, state: "completed" }
-    });
+    return group.attempt!.state === "completed" ? group : options.versions.saveGroup(completedGroup(group));
 }

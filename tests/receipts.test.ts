@@ -2,11 +2,12 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
     mergeReceipt, parseReceipts, serializeReceipts, receiptMatchesConnection, RECEIPT_KEY, utf8Size, type ReceiptApi, type SubmissionReceipt
 } from "../src/contracts/receipts";
-import { GROUPS_KEY, parseGroupReferences, type GroupReferenceApi, type SubmissionGroup } from "../src/contracts/versioning";
+import { GROUPS_KEY, parseGroupReferences, type GroupReference, type GroupReferenceApi, type SubmissionGroup } from "../src/contracts/versioning";
 import { VersionGroups } from "../src/services/receipts";
 import type { AddOnSDKAPI } from "@adobe/ccweb-add-on-sdk-types/iframe-ui";
 
-const state = vi.hoisted(() => ({ api: undefined as (ReceiptApi & GroupReferenceApi) | undefined, values: new Map<string, string>(), rootId: "root" }));
+const state = vi.hoisted(() => ({ api: undefined as (ReceiptApi & GroupReferenceApi) | undefined,
+    values: new Map<string, string>(), rootId: "root", failKey: undefined as string | undefined }));
 vi.mock("https://express.adobe.com/static/add-on-sdk/sdk.js", () => ({
     RuntimeType: { documentSandbox: "documentSandbox" }
 }));
@@ -14,8 +15,14 @@ vi.mock("express-document-sdk", () => ({
     editor: { get documentRoot() {
         return { id: state.rootId, addOnData: {
             getItem: (key: string) => state.values.get(key),
-            setItem: (key: string, value: string) => { state.values.set(key, value); },
-            removeItem: (key: string) => { state.values.delete(key); },
+            setItem: (key: string, value: string) => {
+                if (state.failKey === key) { state.failKey = undefined; throw new Error("Metadata write failed"); }
+                state.values.set(key, value);
+            },
+            removeItem: (key: string) => {
+                if (state.failKey === key) { state.failKey = undefined; throw new Error("Metadata write failed"); }
+                state.values.delete(key);
+            },
             get remainingQuota() {
                 return { sizeInBytes: 3072 - [...state.values].reduce((size, [key, value]) => size + utf8Size(key) + utf8Size(value), 0) };
             }
@@ -32,7 +39,231 @@ const receipt: SubmissionReceipt = {
     workfrontHost: "example.my.workfront.adobe.com", fileName: "Campaign.mp4",
     submittedAt: "2026-12-14T12:00:00.000Z", format: "mp4", scope: "currentPage"
 };
-beforeEach(() => { state.values.clear(); state.rootId = "root"; });
+beforeEach(() => { state.values.clear(); state.rootId = "root"; state.failKey = undefined; });
+
+describe("forgetting a previous document link", () => {
+    const previous = { tenantId: "previous-tenant-aaaaaaaa", connectionId: "previous-connection-aaaaaaaa" };
+    const current = { workfrontHost: receipt.workfrontHost,
+        tenantConnection: { tenantId: "current-tenant-aaaaaaaa", connectionId: "current-connection-aaaaaaaa" } };
+    const context = { expressDocumentId: "source", rootId: "root" };
+    function setup(format: SubmissionReceipt["format"] = "mp4") {
+        const oldReceipt: SubmissionReceipt = { ...receipt, tenantConnection: previous, format,
+            scope: format === "jpg" ? "entireDocument" : "currentPage" };
+        const reference: GroupReference = { id: "previous-group", workfrontHost: receipt.workfrontHost,
+            tenantConnection: previous };
+        state.api!.recordReceipt(context, oldReceipt);
+        state.api!.rememberGroup("source", "root", reference);
+        return { oldReceipt, reference };
+    }
+
+    it("forgets every selected old version and its orphan warning, preserving identical IDs in other connections and unrelated metadata", () => {
+        const h = setup();
+        const oldVersion = { ...h.oldReceipt, submissionId: "older-submission", documentVersionId: "older-version" };
+        const currentReceipt = { ...receipt, tenantConnection: current.tenantConnection };
+        const otherReceipt = { ...receipt, tenantConnection: { ...previous, connectionId: "other-connection-aaaaaaaa" } };
+        const currentGroup = { ...h.reference, tenantConnection: current.tenantConnection };
+        const otherGroup = { ...h.reference, tenantConnection: otherReceipt.tenantConnection };
+        for (const item of [oldVersion, currentReceipt, otherReceipt, receipt]) state.api!.recordReceipt(context, item);
+        for (const item of [currentGroup, otherGroup]) state.api!.rememberGroup("source", "root", item);
+        state.values.set("other", "keep");
+        state.api!.forgetPreviousDocumentLink(context, current, [h.oldReceipt, oldVersion], [h.reference]);
+        expect(parseReceipts(state.values.get(RECEIPT_KEY))!.receipts).toEqual([receipt, otherReceipt, currentReceipt]);
+        expect(parseGroupReferences(state.values.get(GROUPS_KEY), "source")).toEqual([otherGroup, currentGroup]);
+        expect(state.values.get("other")).toBe("keep");
+    });
+
+    it("keeps ambiguous old groups while another old document remains and never erases a known unrelated manifest", () => {
+        const h = setup();
+        const another = { ...h.oldReceipt, documentId: "another-document", submissionId: "another-submission" };
+        const unrelated: GroupReference = { ...h.reference, id: "unrelated-group",
+            recovery: { format: "mp4", scope: "currentPage", pageCount: 1,
+                files: [["omitted-document", "omitted-version", "omitted-submission"]], excluded: [] } };
+        state.api!.recordReceipt(context, another);
+        state.api!.rememberGroup("source", "root", unrelated);
+        state.api!.forgetPreviousDocumentLink(context, current, [h.oldReceipt], [unrelated, h.reference]);
+        expect(parseReceipts(state.values.get(RECEIPT_KEY))!.receipts).toEqual([another]);
+        expect(parseGroupReferences(state.values.get(GROUPS_KEY), "source")).toEqual([unrelated, h.reference]);
+        state.api!.forgetPreviousDocumentLink(context, current, [another], [unrelated, h.reference]);
+        expect(state.values.has(RECEIPT_KEY)).toBe(false);
+        expect(parseGroupReferences(state.values.get(GROUPS_KEY), "source")).toEqual([unrelated]);
+    });
+
+    it.each(["files", "excluded"] as const)("invalidates rather than truncates a bundle when a forgotten member is in %s", field => {
+        const h = setup("jpg");
+        const another = { ...h.oldReceipt, documentId: "another-document", submissionId: "another-submission" };
+        state.api!.recordReceipt(context, another);
+        const member: [string, string, string] = [h.oldReceipt.documentId, h.oldReceipt.documentVersionId, h.oldReceipt.submissionId];
+        const reference: GroupReference = { ...h.reference, recovery: { format: "jpg", scope: "entireDocument", pageCount: 2,
+            files: [[another.documentId, another.documentVersionId, another.submissionId], ...(field === "files" ? [member] : [])],
+            excluded: field === "excluded" ? [member] : [] } };
+        state.api!.rememberGroup("source", "root", reference);
+        state.api!.forgetPreviousDocumentLink(context, current, [h.oldReceipt], [reference]);
+        expect(parseReceipts(state.values.get(RECEIPT_KEY))!.receipts).toEqual([another]);
+        expect(parseGroupReferences(state.values.get(GROUPS_KEY), "source")).toEqual([{
+            ...h.reference, recoveryUnavailable: "link_forgotten"
+        }]);
+    });
+
+    it.each([false, true])("clears the last old document's affected manifest even if it has a missing member (%s)", missingMember => {
+        const h = setup("jpg");
+        const reference: GroupReference = { ...h.reference, recovery: { format: "jpg", scope: "entireDocument", pageCount: 2,
+            files: [[h.oldReceipt.documentId, h.oldReceipt.documentVersionId, h.oldReceipt.submissionId],
+                ...(missingMember ? [["missing-document", "missing-version", "missing-submission"] as [string, string, string]] : [])],
+            excluded: [] } };
+        const currentReceipt = { ...h.oldReceipt, tenantConnection: current.tenantConnection };
+        state.api!.recordReceipt(context, currentReceipt);
+        state.api!.rememberGroup("source", "root", reference);
+        state.api!.forgetPreviousDocumentLink(context, current, [h.oldReceipt], [reference]);
+        expect(state.values.has(GROUPS_KEY)).toBe(false);
+        expect(parseReceipts(state.values.get(RECEIPT_KEY))!.receipts).toEqual([currentReceipt]);
+    });
+
+    it("rejects navigation, copied metadata, current links, changed group snapshots and newly saved versions without mutation", () => {
+        const h = setup();
+        const before = new Map(state.values);
+        expect(() => state.api!.forgetPreviousDocumentLink({ ...context, rootId: "another-root" },
+            current, [h.oldReceipt], [h.reference])).toThrow("changed");
+        expect(() => state.api!.forgetPreviousDocumentLink({ ...context, expressDocumentId: "copy" },
+            current, [h.oldReceipt], [h.reference])).toThrow("another Express document");
+        expect(() => state.api!.forgetPreviousDocumentLink(context, h.oldReceipt,
+            [h.oldReceipt], [h.reference])).toThrow("previous-connection");
+        expect(() => state.api!.forgetPreviousDocumentLink(context, current, [h.oldReceipt],
+            [{ ...h.reference, recoveryPending: true }])).toThrow("submission links changed");
+        expect(state.values).toEqual(before);
+        state.api!.recordReceipt(context, { ...h.oldReceipt, submissionId: "new-submission", documentVersionId: "new-version" });
+        const changed = new Map(state.values);
+        expect(() => state.api!.forgetPreviousDocumentLink(context, current,
+            [h.oldReceipt], [h.reference])).toThrow("document link changed");
+        expect(state.values).toEqual(changed);
+    });
+
+    it.each([RECEIPT_KEY, GROUPS_KEY])("keeps malformed %s metadata intact", key => {
+        const h = setup();
+        state.values.set(key, "broken");
+        const before = new Map(state.values);
+        expect(() => state.api!.forgetPreviousDocumentLink(context, current, [h.oldReceipt], [h.reference])).toThrow();
+        expect(state.values).toEqual(before);
+    });
+
+    it.each([false, true])("restores both collections when receipt %s fails", keepCurrent => {
+        const h = setup();
+        if (keepCurrent) state.api!.recordReceipt(context, { ...receipt, tenantConnection: current.tenantConnection });
+        const before = new Map(state.values);
+        state.failKey = RECEIPT_KEY;
+        expect(() => state.api!.forgetPreviousDocumentLink(context, current,
+            [h.oldReceipt], [h.reference])).toThrow("Metadata write failed");
+        expect(state.values).toEqual(before);
+    });
+
+    it("checks the SDK document again after obtaining the sandbox proxy", async () => {
+        const h = setup();
+        const before = new Map(state.values);
+        let documentId = "source";
+        const service = new VersionGroups({
+            app: { document: { id: async () => documentId } },
+            instance: { runtime: { apiProxy: async () => { documentId = "copy"; return state.api; } } }
+        } as AddOnSDKAPI);
+        await expect(service.forgetPreviousDocumentLink(context, current,
+            [h.oldReceipt], [h.reference])).rejects.toThrow("document changed");
+        expect(state.values).toEqual(before);
+    });
+});
+
+describe("whole-bundle metadata reconnection", () => {
+    function setup() {
+        const oldConnection = { tenantId: "previous-tenant-aaaaaaaa", connectionId: "previous-connection-aaaaaaaa" };
+        const newConnection = { tenantId: "current-tenant-aaaaaaaa", connectionId: "current-connection-aaaaaaaa" };
+        const oldReceipts = ["one", "two"].map(id => ({
+            ...receipt, submissionId: `submission-${id}`, documentId: `document-${id}`, documentVersionId: `version-${id}`,
+            tenantConnection: oldConnection, format: "jpg" as const, scope: "entireDocument" as const, fileName: `${id}.jpg`
+        }));
+        const oldReference = { id: "old-group", workfrontHost: receipt.workfrontHost, tenantConnection: oldConnection,
+            recovery: { format: "jpg" as const, scope: "entireDocument" as const, pageCount: 2,
+                files: oldReceipts.map(item => [item.documentId, item.documentVersionId, item.submissionId] as [string, string, string]),
+                excluded: [] } };
+        const changes = oldReceipts.map(item => ({ previous: [item],
+            replacement: { ...item, submissionId: `recovered-${item.submissionId}`, tenantConnection: newConnection } }));
+        const replacement = { ...oldReference, id: "new-group", tenantConnection: newConnection,
+            recovery: { ...oldReference.recovery,
+                files: changes.map(item => [item.replacement.documentId, item.replacement.documentVersionId,
+                    item.replacement.submissionId] as [string, string, string]) } };
+        const context = { expressDocumentId: "source", rootId: "root" };
+        for (const item of oldReceipts) state.api!.recordReceipt(context, item);
+        state.api!.rememberGroup("source", "root", oldReference);
+        return { oldReference, replacement, context, changes };
+    }
+
+    it("replaces the full bundle in place, preserves unrelated data and is idempotent on retry", () => {
+        const h = setup();
+        state.values.set("other", "keep");
+        state.api!.reconnectGroup(h.context, h.oldReference, h.replacement, h.changes);
+        expect(parseGroupReferences(state.values.get(GROUPS_KEY), "source")).toEqual([h.replacement]);
+        expect(parseReceipts(state.values.get(RECEIPT_KEY))!.receipts).toHaveLength(2);
+        expect(parseReceipts(state.values.get(RECEIPT_KEY))!.receipts.every(item =>
+            receiptMatchesConnection(item, h.replacement))).toBe(true);
+        const before = [...state.values];
+        state.api!.reconnectGroup(h.context, h.oldReference, h.replacement, h.changes);
+        expect([...state.values]).toEqual(before);
+        expect(state.values.get("other")).toBe("keep");
+    });
+
+    it("rejects partial membership, navigation, changed snapshots and insufficient quota without modifying either collection", () => {
+        const h = setup();
+        const before = [...state.values];
+        expect(() => state.api!.reconnectGroup(h.context, h.oldReference, h.replacement, h.changes.slice(0, 1))).toThrow("Every original");
+        expect(() => state.api!.reconnectGroup({ ...h.context, rootId: "other-root" }, h.oldReference, h.replacement, h.changes)).toThrow("changed");
+        expect(() => state.api!.reconnectGroup({ ...h.context, expressDocumentId: "copy" }, h.oldReference, h.replacement, h.changes)).toThrow("another");
+        expect(() => state.api!.reconnectGroup(h.context, { ...h.oldReference, recoveryUnavailable: "metadata_quota" },
+            h.replacement, h.changes)).toThrow("changed");
+        expect([...state.values]).toEqual(before);
+        const used = [...state.values].reduce((total, [key, value]) => total + utf8Size(key) + utf8Size(value), 0);
+        state.values.set("other", "x".repeat(3072 - used - utf8Size("other") - 1));
+        const full = [...state.values];
+        expect(() => state.api!.reconnectGroup(h.context, h.oldReference, h.replacement, h.changes)).toThrow("insufficient");
+        expect([...state.values]).toEqual(full);
+    });
+
+    it("restores the original group reference if the receipt write fails", () => {
+        const h = setup();
+        const before = [...state.values];
+        state.failKey = RECEIPT_KEY;
+        expect(() => state.api!.reconnectGroup(h.context, h.oldReference, h.replacement, h.changes)).toThrow("Metadata write failed");
+        expect([...state.values]).toEqual(before);
+    });
+
+    it("publishes complete membership snapshots and invalidates them while a version update is unfinished", async () => {
+        const h = setup();
+        const service = new VersionGroups({
+            app: { document: { id: async () => "source" } },
+            instance: { runtime: { apiProxy: async () => state.api } }
+        } as AddOnSDKAPI);
+        const group: SubmissionGroup = { id: h.oldReference.id, sourceDocumentId: "source", projectId: "project",
+            projectName: "Project", format: "jpg", scope: "entireDocument", pageCount: 2, revision: 1,
+            files: h.changes.map((change, index) => ({ ...change.previous[0]!, artifactId: `artifact-${index}`, templateId: "template" })) };
+        await service.remember(group, receipt.workfrontHost, h.oldReference.tenantConnection);
+        expect(parseGroupReferences(state.values.get(GROUPS_KEY), "source")[0]?.recovery?.files).toHaveLength(2);
+        await service.remember({ ...group, attempt: { id: "attempt", state: "running", items: [] } },
+            receipt.workfrontHost, h.oldReference.tenantConnection);
+        const saved = parseGroupReferences(state.values.get(GROUPS_KEY), "source")[0]!;
+        expect(saved.recovery?.files).toHaveLength(2);
+        expect(saved.recoveryPending).toBe(true);
+    });
+
+    it("retains normal group links with an explicit unavailable marker when a recovery snapshot cannot fit", () => {
+        const reference = { id: "group", workfrontHost: receipt.workfrontHost,
+            tenantConnection: { tenantId: "previous-tenant-aaaaaaaa", connectionId: "previous-connection-aaaaaaaa" } };
+        state.api!.rememberGroup("source", "root", reference);
+        const used = [...state.values].reduce((total, [key, value]) => total + utf8Size(key) + utf8Size(value), 0);
+        state.values.set("other", "x".repeat(3072 - used - utf8Size("other") - 65));
+        state.api!.rememberGroup("source", "root", { ...reference,
+            recovery: { format: "jpg", scope: "entireDocument", pageCount: 2,
+                files: [["d".repeat(32), "v".repeat(32), "s".repeat(36)]], excluded: [] } });
+        const saved = parseGroupReferences(state.values.get(GROUPS_KEY), "source")[0]!;
+        expect(saved.recovery).toBeUndefined();
+        expect(saved.recoveryUnavailable).toBe("metadata_quota");
+        expect(saved.id).toBe("group");
+    });
+});
 
 describe("submission group references", () => {
     const reference = { id: "group", workfrontHost: "example.workfront.com" };

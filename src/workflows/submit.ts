@@ -6,6 +6,7 @@ import { errorMessage, IntegrationError } from "../services/http";
 import type { UploadedDocument, WorkfrontClient } from "../services/workfront";
 import type { UploadReference } from "../contracts/uploads";
 import { buildApprovalPaths } from "./approval-paths";
+import { time } from "../services/timing";
 
 export interface SubmissionItem {
     submissionId: string;
@@ -80,7 +81,9 @@ export async function approveAttachedDocument(
         item.phase = "requesting";
         publish();
         try {
-            item.approval = await approvals.createApproval(request);
+            item.approval = await time("approval.create", () => approvals.createApproval(request), {
+                submissionId: item.submissionId
+            });
             item.frameSyncStatus = item.approval.frameSyncStatus;
             item.phase = "submitted";
             return;
@@ -95,7 +98,11 @@ export async function approveAttachedDocument(
         if (Date.now() >= deadline) throw new FrameNotReadyError(item.frameSyncStatus ?? null);
         const delay = Math.min(FRAME_POLL_INTERVAL_MS, deadline - Date.now());
         await new Promise(resolve => setTimeout(resolve, delay));
-        await waitForFrame(approvals, item.document.currentVersionID, Math.max(0, deadline - Date.now()));
+        const documentVersionId = item.document.currentVersionID;
+        const remainingMs = Math.max(0, deadline - Date.now());
+        await time("approval.wait-for-frame",
+            () => waitForFrame(approvals, documentVersionId, remainingMs),
+            { submissionId: item.submissionId });
         item.frameSyncStatus = true;
     }
 }
@@ -151,10 +158,10 @@ export async function submitFiles(options: {
             buildApprovalPaths(options.template, item.submissionId);
             item.phase = "uploading";
             publish();
-            item.document = await options.workfront.uploadDocument(options.projectId, file.blob, file.name, {
+            item.document = await time("upload.total", () => options.workfront.uploadDocument(options.projectId, file.blob, file.name, {
                 submissionId: item.submissionId,
                 onUpdate: reference => { item.upload = reference; publish(); }
-            });
+            }), { submissionId: item.submissionId, sizeBytes: file.blob.size });
             item.phase = "attached";
             try {
                 await options.onDocumentAttached?.({ ...item });

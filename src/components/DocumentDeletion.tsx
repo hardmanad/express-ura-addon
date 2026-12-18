@@ -15,6 +15,24 @@ export function DocumentLookupMessage({ status }: { status: DocumentLookupStatus
     return <p role={status.error ? "alert" : "status"} className={status.error ? "error" : "hint"}>{status.text}</p>;
 }
 
+export function PreviousDocumentLinkConsent({ confirming, busy, onReview, onCancel, onConfirm }: {
+    confirming: boolean; busy: boolean;
+    onReview: () => void; onCancel: () => void; onConfirm: () => void;
+}) {
+    return <div className="remove-receipt">
+        {confirming && <p className="hint">Forget this previous document link from this Express file for all
+            collaborators? This also discards recovery details for affected previous submissions and clears
+            unused recovery markers when no links to that previous connection remain. Other document links
+            are kept. No Workfront documents, approvals, or current-connection links are changed.</p>}
+        <div className="receipt-actions">
+            <Button size="s" variant="secondary" disabled={busy} onClick={confirming ? onConfirm : onReview}>
+                Forget previous document link
+            </Button>
+            {confirming && <Button size="s" variant="secondary" disabled={busy} onClick={onCancel}>Keep link</Button>}
+        </div>
+    </div>;
+}
+
 export function DocumentDeletionConsent({ deletion, confirming, busy, onReview, onCancel, onConfirm }: {
     deletion?: DocumentDeletion; confirming: boolean; busy: boolean;
     onReview: () => void; onCancel: () => void; onConfirm: () => void;

@@ -12,8 +12,10 @@ export const organizationCleanupJobSchema = z.object({
         "SUBSCRIPTION_OPERATION_PENDING", "METADATA_WRITERS_PENDING", "WORK_PENDING",
         "CAPABILITIES_OUTSTANDING", "EXECUTIONS_DRAINING", "SUBSCRIPTION_OUTCOME_UNKNOWN",
         "CONTINUATION_IN_PROGRESS"])).max(9),
-    retryAllowed: z.boolean()
-}).strict();
+    retryAllowed: z.boolean(),
+    automatic: z.literal(true).optional(),
+    removeBy: z.iso.datetime().optional()
+}).strict().refine(value => Boolean(value.automatic) === Boolean(value.removeBy));
 export type OrganizationCleanupJob = z.infer<typeof organizationCleanupJobSchema>;
 
 export const disabledOrganizationSchema = z.object({
@@ -35,7 +37,7 @@ export const administratorDeletionSchema = z.object({
         supported: z.boolean(),
         consentRequired: z.boolean(),
         retentionDays: z.literal(30),
-        job: organizationCleanupJobSchema.extend({ status: z.enum(["blocked", "running"]) }).nullable()
+        job: organizationCleanupJobSchema.safeExtend({ status: z.enum(["blocked", "running"]) }).nullable()
     }).strict().refine(value => value.consentRequired || value.job !== null)
 }).strict();
 
@@ -47,7 +49,7 @@ export const removedOrganizationSchema = disabledOrganizationSchema.extend({
         supported: z.literal(true),
         consentRequired: z.literal(false),
         retentionDays: z.literal(30),
-        job: organizationCleanupJobSchema.extend({
+        job: organizationCleanupJobSchema.safeExtend({
             status: z.literal("complete"), phase: z.literal("completed"),
             blockers: z.tuple([]), retryAllowed: z.literal(false)
         })

@@ -3,7 +3,7 @@ import type { AddOnSDKAPI } from "@adobe/ccweb-add-on-sdk-types/iframe-ui";
 import type { AdministratorDeletionContext } from "../src/contracts/organization-deletion";
 import * as auth from "../src/services/auth";
 import { getOrganizationDeletionContext, startOrganizationDeletion,
-    continueOrganizationDeletion } from "../src/services/organization-deletion";
+    continueOrganizationDeletion, createOrganizationDeletionClient } from "../src/services/organization-deletion";
 
 const host = "customer.my.workfront.adobe.com";
 const oauth = { authorize: vi.fn() } as Pick<AddOnSDKAPI["app"]["oauth"], "authorize">;
@@ -15,6 +15,9 @@ const context: AdministratorDeletionContext = {
 const job = { jobId: "550e8400-e29b-41d4-a716-446655440000", status: "running" as const,
     phase: "draining_work" as const, message: "Draining", blockers: [], retryAllowed: true };
 const running = { ...context, deletion: { ...context.deletion, consentRequired: false, job } };
+const accepted = { ...running, deletion: { ...running.deletion, job: {
+    ...job, automatic: true, removeBy: "2026-12-19T16:30:00.000Z"
+} } };
 const terminal = {
     disabled: true, systemAdmin: true, imsOrgId: context.imsOrgId, workfrontHost: host, removed: true, reconnectAllowed: true,
     deletion: { ...running.deletion, job: { ...job, status: "complete", phase: "completed", retryAllowed: false } }
@@ -42,7 +45,7 @@ describe("customer organization deletion client", () => {
             "Content-Type": "application/json", Authorization: "Bearer synthetic-cleanup-only-token"
         });
         expect(authorize).toHaveBeenCalledExactlyOnceWith(oauth);
-        fetch.mockResolvedValueOnce(response(running));
+        fetch.mockResolvedValueOnce(response(accepted));
         const attempt = { idempotencyKey: "550e8400-e29b-41d4-a716-446655440001", revision: context.revision };
         await startOrganizationDeletion(oauth, context, attempt);
         expect(authorize).toHaveBeenCalledTimes(2);
@@ -108,16 +111,49 @@ describe("customer organization deletion client", () => {
         expect(authorize).not.toHaveBeenCalled();
     });
 
-    it("adopts the same unclaimed job only through consented start and never bypasses a continuation lock", async () => {
-        const { fetch, authorize } = setup(running);
+    it("adopts an unclaimed job only through consented start and can schedule an already confirmed, waiting job", async () => {
+        const { fetch, authorize } = setup(accepted);
         const unclaimed = { ...running, deletion: { ...running.deletion, consentRequired: true } };
         const attempt = { idempotencyKey: "550e8400-e29b-41d4-a716-446655440001", revision: context.revision };
         await expect(continueOrganizationDeletion(oauth, unclaimed)).rejects.toMatchObject({ code: "DELETION_NOT_READY" });
         expect((await startOrganizationDeletion(oauth, unclaimed, attempt)).disabled).toBe(true);
         expect(JSON.parse(fetch.mock.calls[0]![1].body).operation).toBe("startTenantDeletion");
         const locked = { ...running, deletion: { ...running.deletion, job: { ...job, retryAllowed: false } } };
-        await expect(continueOrganizationDeletion(oauth, locked)).rejects.toMatchObject({ code: "DELETION_NOT_READY" });
-        expect(authorize).toHaveBeenCalledTimes(1);
-        expect(fetch).toHaveBeenCalledTimes(1);
+        await expect(continueOrganizationDeletion(oauth, locked)).resolves.toEqual(accepted);
+        expect(authorize).toHaveBeenCalledTimes(2);
+        expect(fetch).toHaveBeenCalledTimes(2);
+    });
+
+    it("signs in once and reuses only that in-memory authorization for confirmation and status discovery", async () => {
+        const { authorize, fetch } = setup();
+        const client = createOrganizationDeletionClient(oauth, host);
+        await client.getContext();
+        fetch.mockImplementation(async () => response(accepted));
+        expect(await client.start(context, {
+            idempotencyKey: "550e8400-e29b-41d4-a716-446655440001", revision: context.revision
+        })).toEqual(accepted);
+        await client.getContext();
+        expect(authorize).toHaveBeenCalledOnce();
+        expect(fetch).toHaveBeenCalledTimes(3);
+        expect(fetch.mock.calls.map(call => JSON.parse(call[1].body).operation))
+            .toEqual(["getTenantDeletionContext", "startTenantDeletion", "getTenantDeletionContext"]);
+        const anotherPanel = createOrganizationDeletionClient(oauth, host);
+        await expect(anotherPanel.start(context, {
+            idempotencyKey: "550e8400-e29b-41d4-a716-446655440001", revision: context.revision
+        })).rejects.toMatchObject({ code: "DELETION_SIGN_IN_REQUIRED" });
+        expect(authorize).toHaveBeenCalledOnce();
+    });
+
+    it("automatically queues an already confirmed legacy removal after verification with no extra prompt or sign-in", async () => {
+        const { authorize, fetch } = setup();
+        fetch.mockImplementationOnce(async () => response({
+            ...running, deletion: { ...running.deletion, job: { ...job, retryAllowed: false } }
+        })).mockImplementation(async () => response(accepted));
+        const client = createOrganizationDeletionClient(oauth, host);
+        expect(await client.getContext()).toEqual(accepted);
+        await client.getContext();
+        expect(authorize).toHaveBeenCalledOnce();
+        expect(fetch.mock.calls.map(call => JSON.parse(call[1].body).operation))
+            .toEqual(["getTenantDeletionContext", "continueTenantDeletion", "getTenantDeletionContext"]);
     });
 });

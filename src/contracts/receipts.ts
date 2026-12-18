@@ -34,6 +34,7 @@ export interface ReceiptApi {
 }
 
 export type ReceiptReference = Pick<SubmissionReceipt, "submissionId" | "documentId" | "documentVersionId" | "workfrontHost" | "tenantConnection">;
+export type ReceiptConnection = Pick<ReceiptReference, "workfrontHost" | "tenantConnection">;
 
 function sameConnection(left: TenantConnection | undefined, right: TenantConnection | undefined): boolean {
     return left?.tenantId === right?.tenantId && left?.connectionId === right?.connectionId;
@@ -59,6 +60,12 @@ function isConnection(value: unknown): value is TenantConnection {
     return isObject(value) && Object.keys(value).length === 2 &&
         typeof value.tenantId === "string" && /^[A-Za-z0-9_-]{16,128}$/.test(value.tenantId) &&
         typeof value.connectionId === "string" && /^[A-Za-z0-9_-]{16,128}$/.test(value.connectionId);
+}
+
+export function isReceiptConnection(value: unknown): value is ReceiptConnection {
+    return isObject(value) && typeof value.workfrontHost === "string" &&
+        /^[a-z0-9-]+(?:\.my)?\.workfront(?:\.adobe)?\.com$/.test(value.workfrontHost) &&
+        (value.tenantConnection === undefined || isConnection(value.tenantConnection));
 }
 
 export function isReceiptReference(value: unknown): value is ReceiptReference {
@@ -158,4 +165,27 @@ export function mergeReceipt(
         throw new Error("The Express document has insufficient metadata space for this submission receipt.");
     }
     return collection;
+}
+
+export function reconnectReceipts(collection: ReceiptCollection, changes: {
+    previous: ReceiptReference[]; replacement: SubmissionReceipt;
+}[]): ReceiptCollection {
+    if (!changes.length || changes.length > 20) throw new Error("Choose a complete saved bundle to reconnect.");
+    let receipts = [...collection.receipts];
+    for (const { previous, replacement } of changes) {
+        if (!isReceipt(replacement) || !replacement.tenantConnection || !previous.length || previous.some(item =>
+            !isReceiptReference(item) || !item.tenantConnection || item.documentId !== replacement.documentId ||
+            item.workfrontHost !== replacement.workfrontHost || receiptMatchesConnection(item, replacement))) {
+            throw new Error("The replacement association does not match the saved Workfront document.");
+        }
+        const remaining = previous.filter(item => receipts.some(receipt => sameReceipt(item, receipt)));
+        const alreadySaved = receipts.some(receipt => JSON.stringify(receipt) === JSON.stringify(replacement));
+        if (remaining.length !== previous.length && !(remaining.length === 0 && alreadySaved)) {
+            throw new Error("Saved associations changed. Review the whole bundle again.");
+        }
+        receipts = receipts.filter(receipt => !previous.some(item => sameReceipt(item, receipt)) &&
+            !sameReceipt(receipt, replacement));
+        receipts.unshift(replacement);
+    }
+    return { ...collection, version: 2, receipts };
 }

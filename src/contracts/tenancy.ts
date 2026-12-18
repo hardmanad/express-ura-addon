@@ -17,6 +17,15 @@ export const tenantConnectionSchema = z.object({
     }).strict()
 }).strict();
 
+const uploadConcurrencySchema = z.object({
+    perUser: z.number().int().min(1).max(50),
+    perTenant: z.number().int().min(1).max(50)
+}).strict().refine(value => value.perUser <= value.perTenant);
+
+export const tenantConcurrencyContextSchema = tenantConnectionSchema
+    .omit({ serviceMode: true, registered: true })
+    .extend({ upload: z.object({ concurrency: uploadConcurrencySchema }).strict() }).strict();
+
 export const tenantSubmissionContextSchema = tenantConnectionSchema
     .omit({ serviceMode: true, registered: true, submission: true })
     .extend({
@@ -27,7 +36,10 @@ export const tenantSubmissionContextSchema = tenantConnectionSchema
         }).strict(),
         upload: z.object({
             maxBytes: z.number().int().positive(),
-            contentTypes: z.array(z.string().min(1)).min(1)
+            contentTypes: z.array(z.string().min(1)).min(1),
+            workerAttachment: z.boolean().optional(),
+            inlineMaxRequestBytes: z.number().int().positive().max(64 * 1024).optional(),
+            concurrency: uploadConcurrencySchema.optional()
         }).strict()
     }).strict();
 

@@ -1,12 +1,11 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@swc-react/button";
 import type { AddOnSDKAPI } from "@adobe/ccweb-add-on-sdk-types/iframe-ui";
 import LoadingIndicator from "./LoadingIndicator";
 import { TenantSetupFailure } from "./TenantSetup";
 import type { AdministratorDeletionContext, OrganizationCleanupJob, OrganizationDeletionContext } from "../contracts/organization-deletion";
 export type { OrganizationCleanupJob } from "../contracts/organization-deletion";
-import { getOrganizationDeletionContext, startOrganizationDeletion,
-    continueOrganizationDeletion } from "../services/organization-deletion";
+import { createOrganizationDeletionClient } from "../services/organization-deletion";
 import { IntegrationError } from "../services/http";
 
 export function OrganizationDeletionConsent({ host, organizationId, busy, onDelete }: {
@@ -15,11 +14,8 @@ export function OrganizationDeletionConsent({ host, organizationId, busy, onDele
 }) {
     const [confirmation, setConfirmation] = useState("");
     const [consent, setConsent] = useState(false);
-    return <form className="organization-delete-confirmation" onSubmit={event => {
-        event.preventDefault();
-        if (!busy && consent && confirmation === host) onDelete();
-    }}>
-        <h3>Delete this organization's add-on data?</h3>
+    return <div className="organization-delete-confirmation" role="group" aria-labelledby="organization-delete-confirmation-heading">
+        <h3 id="organization-delete-confirmation-heading">Delete this organization's add-on data?</h3>
         <p>This cannot be undone. It removes the add-on connection and its stored data for
             <strong> all users in your organization</strong>, including saved sign-ins, submission tracking,
             approval/version tracking and deletion notifications. The add-on's managed Workfront event
@@ -28,6 +24,9 @@ export function OrganizationDeletionConsent({ host, organizationId, busy, onDele
             will be deleted or changed.</strong> Files already transferred between the products stay as they are.
             Add-on references already saved inside Express documents are not edited.</p>
         <p>Organization: <strong>{organizationId}</strong><br />Workfront: <strong>{host}</strong></p>
+        <p>Access closes immediately after confirmation. Stored integration data will be removed
+            in the background within 24 hours; you do not need to keep the add-on open.</p>
+        <p className="hint">This administrator authorization is used only to finish cleanup automatically.</p>
         <p className="hint">A minimal, token-free completion receipt is retained for 30 days so removal
             can be confirmed after a lost response. Backup expiration follows the service's retention
             policy; immediate backup erasure is not promised.</p>
@@ -41,24 +40,26 @@ export function OrganizationDeletionConsent({ host, organizationId, busy, onDele
             <span>I authorize permanent removal of this organization's add-on data for all users,
                 including pending tracking/events and the minimal receipt retention described above.</span>
         </label>
-        <Button type="submit" variant="negative" disabled={busy || !consent || confirmation !== host}>
+        <Button type="button" variant="negative" disabled={busy || !consent || confirmation !== host}
+            onClick={() => { if (!busy && consent && confirmation === host) onDelete(); }}>
             Delete organization and add-on data
         </Button>
-    </form>;
+    </div>;
 }
 
 export function OrganizationDisabledView({ host, systemAdmin, job, busy, error, supported = false,
-    consentRequired = !job, organizationId, onVerify, onDelete, onContinue, onRefresh, onLeave }: {
+    consentRequired = !job, organizationId, onVerify, onDelete, onRefresh, onLeave }: {
     host: string; systemAdmin?: boolean; organizationId?: string;
     job?: OrganizationCleanupJob | null; busy: boolean; supported?: boolean; error?: unknown; consentRequired?: boolean;
-    onVerify: () => void; onDelete: () => void; onContinue: () => void; onRefresh: () => void;
+    onVerify: () => void; onDelete: () => void; onRefresh: () => void;
     onLeave: () => void;
 }) {
     const heading = useRef<HTMLHeadingElement>(null);
-    useEffect(() => { heading.current?.focus(); }, [host, job?.status === "complete"]);
+    useEffect(() => { heading.current?.focus(); }, [host, job?.status === "complete", job?.automatic]);
     return <section className="organization-disabled" aria-labelledby="organization-disabled-heading">
         <h2 id="organization-disabled-heading" tabIndex={-1} ref={heading}>
-            {job?.status === "complete" ? "Organization removed from this add-on" : "Your organization has been disabled"}
+            {job?.status === "complete" ? "Organization removed from this add-on" :
+                job?.automatic ? "Organization add-on account deleted" : "Your organization has been disabled"}
         </h2>
         <p className="connection-instance">{host}</p>
         {job?.status === "complete" ? <>
@@ -68,6 +69,12 @@ export function OrganizationDisabledView({ host, systemAdmin, job, busy, error, 
                 Files already transferred between the products remain in place.</p>
             <p className="hint">The minimal completion receipt expires after 30 days. Previously saved references
                 in Express documents were not edited. Backup expiration follows the service retention policy.</p>
+            <Button type="button" variant="secondary" disabled={busy} onClick={onLeave}>Start new customer setup</Button>
+        </> : job?.automatic ? <>
+            <p role="status">{job.message}</p>
+            <p>Your Express files, Workfront documents, versions, approvals and Frame.io assets are unchanged.</p>
+            <p className="hint">A minimal completion receipt is retained for 30 days after cleanup.
+                Backup expiration follows the service retention policy.</p>
             <Button type="button" variant="secondary" disabled={busy} onClick={onLeave}>Return to sign in</Button>
         </> : <>
             <p>Normal add-on actions are blocked for everyone in your organization.</p>
@@ -75,9 +82,9 @@ export function OrganizationDisabledView({ host, systemAdmin, job, busy, error, 
                 You can no longer use this add-on while your organization is disabled.</p> :
                 systemAdmin === true ? <>
                     <p>You are a verified Workfront system administrator.</p>
-                    {job && !consentRequired ? <p>A removal request has already been accepted for this organization.
-                        Leaving this screen does not cancel it or restore removed data. Review its progress and
-                        continue the same request when allowed.</p> : supported && consentRequired ?
+                    {job && !consentRequired ? <p>Your earlier removal confirmation is saved.
+                        Refresh status to confirm automatic cleanup is scheduled. You do not need to
+                        confirm deletion again.</p> : supported && consentRequired ?
                         <p>You can leave the organization disabled and keep its add-on data, or permanently remove
                             the organization's add-on data for all users. Neither option re-enables normal access.</p> :
                         <p>Verify the latest removal status before taking another action.</p>}
@@ -87,23 +94,6 @@ export function OrganizationDisabledView({ host, systemAdmin, job, busy, error, 
                     {!supported && <p role="status">Deletion is not currently available from this screen.
                         Normal access stays blocked. Refresh to verify the current state; an earlier removal
                         request may already be in progress.</p>}
-                    {job && <section aria-labelledby="organization-cleanup-progress" aria-live="polite">
-                        <h3 id="organization-cleanup-progress">Organization removal progress</h3>
-                        <p>{job.message}</p>
-                        <p className="hint">Stage: {job.phase.replace(/_/g, " ")}. Reference: {job.jobId}</p>
-                        {job.blockers.length > 0 && <>
-                            <h4>Waiting for safe cleanup</h4>
-                            <ul>{job.blockers.map(blocker => <li key={blocker}>{blocker.replace(/_/g, " ").toLowerCase()}</li>)}</ul>
-                        </>}
-                        <p>Removal has not completed. Closing the add-on does not undo a committed deletion
-                            request. Sign in as a system administrator again to discover and continue the same request.</p>
-                        {supported && !consentRequired && job.retryAllowed &&
-                            <Button type="button" variant="secondary" disabled={busy} onClick={onContinue}>
-                            Sign in and continue removal
-                        </Button>}
-                        {!job.retryAllowed && <p role="status">Continuation is not currently allowed.
-                            Refresh status before retrying.</p>}
-                    </section>}
                     <Button type="button" variant="secondary" disabled={busy} onClick={onRefresh}>Refresh removal status</Button>
                 </> : <>
                     <p>Contact your Workfront system administrator with questions. Administrator authority has
@@ -123,9 +113,16 @@ export function OrganizationDisabledView({ host, systemAdmin, job, busy, error, 
     </section>;
 }
 
-export default function OrganizationDisabled({ host, oauth, onLeave }: {
-    host: string; oauth: Pick<AddOnSDKAPI["app"]["oauth"], "authorize">; onLeave: () => Promise<void>;
+function isAccountDeleted(context: OrganizationDeletionContext | undefined): boolean {
+    return !!context && context.disabled && context.systemAdmin === true && !context.deletion.consentRequired &&
+        (context.deletion.job?.automatic === true || context.deletion.job?.status === "complete");
+}
+
+export default function OrganizationDisabled({ host, oauth, onLeave, onAccountDeleted }: {
+    host: string; oauth: Pick<AddOnSDKAPI["app"]["oauth"], "authorize">; onLeave: (accountDeleted: boolean) => Promise<void>;
+    onAccountDeleted?: () => Promise<void>;
 }) {
+    const client = useMemo(() => createOrganizationDeletionClient(oauth, host), [oauth, host]);
     const [context, setContext] = useState<OrganizationDeletionContext>();
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState<unknown>();
@@ -134,6 +131,7 @@ export default function OrganizationDisabled({ host, oauth, onLeave }: {
     const request = useRef<AbortController>();
     const startAttempt = useRef<{ idempotencyKey: string; revision: string }>();
     const selection = useRef<Pick<AdministratorDeletionContext, "imsOrgId" | "tenantId" | "connectionId">>();
+    const browserForgotten = useRef(false);
     useEffect(() => () => { request.current?.abort(); }, []);
     const verified = context?.disabled && context.systemAdmin ? context : undefined;
     const administrator = verified && "tenantId" in verified ? verified : undefined;
@@ -162,6 +160,14 @@ export default function OrganizationDisabled({ host, oauth, onLeave }: {
             }
             setContext(result);
             setNeedsRefresh(false);
+            if (isAccountDeleted(result) && onAccountDeleted && !browserForgotten.current) {
+                try {
+                    await onAccountDeleted();
+                    browserForgotten.current = true;
+                } catch (resetError) {
+                    if (!controller.signal.aborted) setError(resetError);
+                }
+            }
             if (!result.disabled) {
                 setError(new IntegrationError("This sign-in did not find a disabled connection. Return to sign in and review your account.",
                     "DELETION_CONTEXT_CHANGED"));
@@ -179,23 +185,19 @@ export default function OrganizationDisabled({ host, oauth, onLeave }: {
             lock.current = false;
         }
     }
-    const refresh = () => run(signal => getOrganizationDeletionContext(oauth, host, signal));
+    const refresh = () => run(signal => client.getContext(signal));
     const remove = () => {
         if (!administrator || needsRefresh) return;
         startAttempt.current ??= { idempotencyKey: crypto.randomUUID(), revision: administrator.revision };
         const attempt = startAttempt.current;
-        return run(signal => startOrganizationDeletion(oauth, administrator, attempt, signal), true);
-    };
-    const proceed = () => {
-        if (!administrator || needsRefresh) return;
-        return run(signal => continueOrganizationDeletion(oauth, administrator, signal), true);
+        return run(signal => client.start(administrator, attempt, signal), true);
     };
     const leave = async () => {
         if (lock.current) return;
         lock.current = true;
         setBusy(true);
         setError(undefined);
-        try { await onLeave(); }
+        try { await onLeave(isAccountDeleted(context)); }
         catch (error) { setError(error); }
         finally { lock.current = false; setBusy(false); }
     };
@@ -205,5 +207,5 @@ export default function OrganizationDisabled({ host, oauth, onLeave }: {
         consentRequired={administrator?.deletion.consentRequired}
         supported={Boolean(administrator?.deletion.supported) && !needsRefresh}
         busy={busy} error={error} onVerify={refresh} onRefresh={refresh}
-        onDelete={remove} onContinue={proceed} onLeave={leave} />;
+        onDelete={remove} onLeave={leave} />;
 }

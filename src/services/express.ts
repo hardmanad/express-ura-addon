@@ -1,4 +1,5 @@
 import type { AddOnSDKAPI } from "@adobe/ccweb-add-on-sdk-types/iframe-ui";
+import { time } from "./timing";
 
 export type ExportFormat = "png" | "jpg" | "pdf" | "mp4" | "pptx";
 export type ExportScope = "currentPage" | "entireDocument";
@@ -23,11 +24,11 @@ export class ExpressService {
     constructor(private readonly sdk: AddOnSDKAPI) {}
 
     async describe(scope: ExportScope) {
-        const [documentPages, isPresentation, title] = await Promise.all([
+        const [documentPages, isPresentation, title] = await time("express.describe", () => Promise.all([
             this.sdk.app.document.getPagesMetadata({ range: this.sdk.constants.Range.entireDocument }),
             this.sdk.app.document.isPresentation(),
             this.sdk.app.document.title()
-        ]);
+        ]), { scope });
         if (!documentPages.length) throw new Error("No Express pages are available to export.");
         const hasMotion = documentPages.some(page =>
             page.hasTemporalContent || page.hasVideoContent || page.hasAudioContent || page.hasAnimatedContent
@@ -54,14 +55,14 @@ export class ExpressService {
         if (!description.formats.includes(format)) {
             throw new Error("The document changed. Refresh the available export formats.");
         }
-        if (!await this.sdk.app.document.exportAllowed()) {
+        if (!await time("express.export-allowed", () => this.sdk.app.document.exportAllowed(), { format, scope })) {
             throw new Error("Adobe Express currently restricts export of this document. Obtain approval before exporting.");
         }
-        const renditions = await this.sdk.app.document.createRenditions({
+        const renditions = await time("express.renditions", () => this.sdk.app.document.createRenditions({
             range: this.sdk.constants.Range[pageIds ? "specificPages" : scope],
             ...(pageIds ? { pageIds } : {}),
             format: this.sdk.constants.RenditionFormat[format]
-        }, this.sdk.constants.RenditionIntent.export);
+        }, this.sdk.constants.RenditionIntent.export), { format, scope });
         if (!renditions.length || renditions.some(rendition => rendition.blob.size === 0)) {
             throw new Error("Express returned no usable exported content.");
         }

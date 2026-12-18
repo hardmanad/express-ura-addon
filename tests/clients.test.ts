@@ -101,6 +101,226 @@ describe("integration clients", () => {
         }
     });
 
+    it("pins recovery to the current tenant while supplying only the reviewed previous document association", async () => {
+        const selected = { ...tenantSettings, imsOrgId: tenantContext.imsOrgId };
+        const reference = { id: "00000000-0000-4000-8000-000000000001", workfrontHost: settings.workfrontHost,
+            tenantConnection: { tenantId: "previous-tenant-aaaaaaaa", connectionId: "previous-connection-aaaaaaaa" } };
+        const receipt = { submissionId: "00000000-0000-4000-8000-000000000002",
+            documentId: "d".repeat(32), documentVersionId: "e".repeat(32), workfrontHost: settings.workfrontHost,
+            tenantConnection: reference.tenantConnection, fileName: "Page.jpg", submittedAt: "2026-12-18T12:00:00Z",
+            format: "jpg" as const, scope: "entireDocument" as const };
+        const context = { documentId: receipt.documentId, documentVersionId: "f".repeat(32), projectId: "c".repeat(32),
+            name: "Page.jpg", version: "2", approvalExists: false, pending: false, canRecall: false, canAddVersion: true };
+        const bound = { ...selected.tenantConnection, imsOrgId: selected.imsOrgId, workfrontHost: selected.workfrontHost };
+        const reconnected = { context, submissionId: "00000000-0000-4000-8000-000000000003",
+            groupId: "00000000-0000-4000-8000-000000000004" };
+        const fetch = vi.fn().mockResolvedValueOnce(proxyJson({ ...bound, result: { context } }))
+            .mockResolvedValueOnce(proxyJson({ ...bound, result: reconnected }));
+        vi.stubGlobal("fetch", fetch);
+        const client = new VersioningClient(selected);
+        expect(await client.inspectAssociation(reference, receipt)).toEqual(context);
+        expect(await client.reconnectAssociation(reference, receipt, context.documentVersionId)).toEqual(reconnected);
+        expect(JSON.parse(fetch.mock.calls[0]?.[1].body)).toEqual({
+            operation: "inspectDocumentAssociation", tokenType: "Bearer", workfrontHost: reference.workfrontHost,
+            previousConnection: reference.tenantConnection, groupId: reference.id, submissionId: receipt.submissionId,
+            documentId: receipt.documentId, documentVersionId: receipt.documentVersionId
+        });
+        expect(JSON.parse(fetch.mock.calls[1]?.[1].body).expectedVersionId).toBe(context.documentVersionId);
+        for (const data of [
+            { ...bound, result: { ...reconnected, context: { ...context, documentId: "other" } } },
+            { ...bound, result: { ...reconnected, context: { ...context, documentVersionId: receipt.documentVersionId } } },
+            { ...bound, connectionId: reference.tenantConnection.connectionId, result: reconnected }
+        ]) {
+            fetch.mockResolvedValueOnce(proxyJson(data));
+            await expect(client.reconnectAssociation(reference, receipt, context.documentVersionId))
+                .rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+        }
+    });
+
+    it("discovers status concurrency without upload readiness and validates limits and tenant binding", async () => {
+        const data = {
+            ...tenantSettings.tenantConnection, imsOrgId: tenantContext.imsOrgId, workfrontHost: settings.workfrontHost,
+            submission: { allowed: false, code: "TENANT_SUBMISSION_NOT_READY",
+                message: "New uploads are not ready.", deliveryStatus: "unverified" },
+            upload: { concurrency: { perUser: 2, perTenant: 5 } }
+        };
+        const fetch = vi.fn().mockResolvedValueOnce(proxyJson(data));
+        vi.stubGlobal("fetch", fetch);
+        const client = new WorkfrontClient({ ...tenantSettings, imsOrgId: tenantContext.imsOrgId });
+        expect(await client.getStatusConcurrency()).toEqual({ perUser: 2, perTenant: 5 });
+        expect(JSON.parse(fetch.mock.calls[0]?.[1].body)).toEqual({
+            operation: "getTenantContext", includeUploadConcurrency: true
+        });
+        expect(fetch).toHaveBeenCalledTimes(1);
+        expect(fetch.mock.calls[0]?.[1].headers).not.toHaveProperty("X-Workfront-Access-Token");
+        for (const changes of [
+            { upload: undefined }, { upload: { concurrency: { perUser: 0, perTenant: 5 } } },
+            { upload: { concurrency: { perUser: 6, perTenant: 5 } } },
+            { upload: { concurrency: { perUser: 1.5, perTenant: 5 } } },
+            { upload: { concurrency: { perUser: 3, perTenant: 51 } } },
+            { connectionId: "connection-other-aaaaaaaa" }, { tenantId: "tenant-other-aaaaaaaa" },
+            { imsOrgId: "000000000000000000000002@AdobeOrg" }, { workfrontHost: "other.my.workfront.com" }
+        ]) {
+            fetch.mockResolvedValueOnce(proxyJson({ ...data, ...changes }));
+            await expect(client.getStatusConcurrency()).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+        }
+    });
+
+    it("requests and validates advertised concurrency explicitly without adding a separate readiness call", async () => {
+        const data = { ...tenantContext, upload: { ...tenantContext.upload, concurrency: { perUser: 3, perTenant: 6 } } };
+        const fetch = vi.fn().mockResolvedValueOnce(proxyJson(data));
+        vi.stubGlobal("fetch", fetch);
+        const client = new WorkfrontClient({ ...tenantSettings, imsOrgId: tenantContext.imsOrgId });
+        expect((await client.getTenantSubmissionContext(true)).upload.concurrency).toEqual({ perUser: 3, perTenant: 6 });
+        expect(fetch).toHaveBeenCalledTimes(1);
+        expect(JSON.parse(fetch.mock.calls[0]?.[1].body)).toEqual({
+            operation: "getTenantSubmissionContext", includeUploadConcurrency: true, includeWorkerAttachment: true, includeInlineUpload: true
+        });
+        for (const concurrency of [undefined, { perUser: 0, perTenant: 6 }, { perUser: 3.5, perTenant: 6 },
+            { perUser: 7, perTenant: 6 }, { perUser: 3, perTenant: 51 }]) {
+            fetch.mockResolvedValueOnce(proxyJson({ ...data, upload: { ...data.upload, concurrency } }));
+            await expect(client.getTenantSubmissionContext(true)).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+        }
+    });
+
+    it.each([false, true])("uses a single transfer-and-attachment job when advertised (existing document: %s)", async version => {
+        const document = { ID: "d".repeat(32), currentVersionID: "f".repeat(32), name: version ? "Original document" : "art.png" };
+        const target = version ? { documentId: document.ID, documentVersionId: "e".repeat(32) } : undefined;
+        const context = { ...tenantContext, upload: {
+            ...tenantContext.upload, concurrency: { perUser: 3, perTenant: 6 }, workerAttachment: true
+        } };
+        const fetch = vi.fn().mockResolvedValueOnce(proxyJson(context))
+            .mockResolvedValueOnce(proxyJson(prepared)).mockResolvedValueOnce(new Response(null, { status: 201 }))
+            .mockResolvedValueOnce(proxyJson(dispatched)).mockResolvedValueOnce(proxyJson({ ...completed, document }));
+        vi.stubGlobal("fetch", fetch);
+        const client = new WorkfrontClient({ ...tenantSettings, imsOrgId: tenantContext.imsOrgId });
+        await client.getTenantSubmissionContext(true);
+        const submissionId = crypto.randomUUID();
+        await expect(client.uploadDocument("c".repeat(32), file, "art.png", {
+            submissionId, operationId: submissionId, target
+        })).resolves.toEqual(document);
+        expect(JSON.parse(fetch.mock.calls[1]?.[1].body)).toMatchObject({
+            operation: "prepareUpload", attachment: { projectId: "c".repeat(32),
+                ...(target ? { documentId: target.documentId, expectedVersionId: target.documentVersionId } : {}) }
+        });
+        expect(fetch).toHaveBeenCalledTimes(5);
+        const operations = fetch.mock.calls.filter(([, init]) => typeof init?.body === "string")
+            .map(([, init]) => JSON.parse(init.body).operation);
+        expect(operations).toEqual(["getTenantSubmissionContext", "prepareUpload", "finishUpload", "getUploadStatus"]);
+    });
+
+    it.each([false, true])("uploads and attaches eligible bytes in one inline request (existing document: %s)", async version => {
+        const submissionId = crypto.randomUUID();
+        const document = { ID: "d".repeat(32), currentVersionID: "f".repeat(32), name: version ? "Original document" : "art.png" };
+        const target = version ? { documentId: document.ID, documentVersionId: "e".repeat(32) } : undefined;
+        const result = { submissionId, uploadId: crypto.randomUUID(), jobId: crypto.randomUUID(), document };
+        const context = { ...tenantContext, upload: { ...tenantContext.upload,
+            concurrency: { perUser: 3, perTenant: 6 }, inlineMaxRequestBytes: 64 * 1024
+        } };
+        const fetch = vi.fn().mockResolvedValueOnce(proxyJson(context)).mockResolvedValueOnce(proxyJson(result));
+        vi.stubGlobal("fetch", fetch);
+        const client = new WorkfrontClient({ ...tenantSettings, imsOrgId: tenantContext.imsOrgId });
+        await client.getTenantSubmissionContext(true);
+        const onUpdate = vi.fn();
+        await expect(client.uploadDocument("c".repeat(32), file, "art.png", {
+            submissionId, operationId: submissionId, target, onUpdate
+        })).resolves.toEqual(document);
+        expect(JSON.parse(fetch.mock.calls[1]?.[1].body)).toEqual({
+            operation: "uploadInline", tokenType: "Bearer", submissionId,
+            fileName: "art.png", contentType: "image/png", sizeBytes: file.size, contentBase64: btoa("image"),
+            attachment: { projectId: "c".repeat(32),
+                ...(target ? { documentId: target.documentId, expectedVersionId: target.documentVersionId } : {}) }
+        });
+        expect(onUpdate).toHaveBeenLastCalledWith({ submissionId, transferId: submissionId, uploadId: result.uploadId, jobId: result.jobId });
+        expect(fetch.mock.calls[1]?.[1].headers).toHaveProperty("X-Workfront-Access-Token", "test-workfront-token");
+        expect(fetch).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([false, true])("uses the complete UTF-8 JSON boundary, including base64 and filename overhead (over limit: %s)", async overLimit => {
+        const submissionId = crypto.randomUUID();
+        const header = {
+            operation: "uploadInline", tokenType: "Bearer", submissionId,
+            fileName: "\u00e9.png", contentType: "image/png", sizeBytes: 49_000,
+            attachment: { projectId: "c".repeat(32) }, contentBase64: ""
+        };
+        while (new TextEncoder().encode(JSON.stringify(header)).length % 4) header.fileName += "x";
+        const size = (64 * 1024 - new TextEncoder().encode(JSON.stringify(header)).length) / 4 * 3 + (overLimit ? 1 : 0);
+        const largeFile = new Blob([new Uint8Array(size)], { type: "image/png" });
+        const document = { ID: "d".repeat(32), currentVersionID: "f".repeat(32), name: header.fileName };
+        const context = { ...tenantContext, upload: { maxBytes: 100_000, contentTypes: ["image/png"],
+            concurrency: { perUser: 3, perTenant: 6 }, workerAttachment: true, inlineMaxRequestBytes: 64 * 1024
+        } };
+        const fetch = vi.fn().mockResolvedValueOnce(proxyJson(context));
+        if (overLimit) {
+            fetch.mockResolvedValueOnce(proxyJson({ ...prepared, fileName: header.fileName, sizeBytes: size }))
+                .mockResolvedValueOnce(new Response(null, { status: 201 })).mockResolvedValueOnce(proxyJson(dispatched))
+                .mockResolvedValueOnce(proxyJson({ ...completed, fileName: header.fileName, sizeBytes: size, document }));
+        } else fetch.mockResolvedValueOnce(proxyJson({ submissionId, uploadId: crypto.randomUUID(), jobId: crypto.randomUUID(), document }));
+        vi.stubGlobal("fetch", fetch);
+        const client = new WorkfrontClient({ ...tenantSettings, imsOrgId: tenantContext.imsOrgId });
+        await client.getTenantSubmissionContext(true);
+        await expect(client.uploadDocument("c".repeat(32), largeFile, header.fileName, { submissionId })).resolves.toEqual(document);
+        expect(JSON.parse(fetch.mock.calls[1]?.[1].body).operation).toBe(overLimit ? "prepareUpload" : "uploadInline");
+        if (!overLimit) expect(new TextEncoder().encode(fetch.mock.calls[1]?.[1].body).length).toBe(64 * 1024);
+        expect(fetch).toHaveBeenCalledTimes(overLimit ? 5 : 2);
+    });
+
+    it.each(["network", "timeout", "server-checkpoint", "gateway-timeout", "missing-document", "invalid-document", "wrong-submission", "wrong-target", "unchanged-version"])(
+        "never retries or stages an ambiguous inline submission (%s)", async failure => {
+            const submissionId = crypto.randomUUID();
+            const target = { documentId: "d".repeat(32), documentVersionId: "e".repeat(32) };
+            const result = {
+                submissionId: failure === "wrong-submission" ? crypto.randomUUID() : submissionId,
+                uploadId: crypto.randomUUID(), jobId: crypto.randomUUID(),
+                document: failure === "missing-document" ? undefined : {
+                    ID: failure === "invalid-document" ? "bad" : failure === "wrong-target" ? "a".repeat(32) : target.documentId,
+                    currentVersionID: failure === "unchanged-version" ? target.documentVersionId : "f".repeat(32), name: "Original"
+                }
+            };
+            const context = { ...tenantContext, upload: { ...tenantContext.upload,
+                concurrency: { perUser: 3, perTenant: 6 }, inlineMaxRequestBytes: 64 * 1024
+            } };
+            const fetch = vi.fn().mockResolvedValueOnce(proxyJson(context));
+            if (failure === "network") fetch.mockRejectedValueOnce(new TypeError("Connection lost"));
+            else if (failure === "timeout") fetch.mockRejectedValueOnce(new DOMException("Timed out", "TimeoutError"));
+            else if (failure === "server-checkpoint" || failure === "gateway-timeout") {
+                fetch.mockResolvedValueOnce(json({ requestId: "request", error: {
+                    code: failure === "server-checkpoint" ? "TENANT_UPLOAD_STORAGE_UNAVAILABLE" : "REQUEST_TIMEOUT",
+                    message: "The request could not be confirmed.", jobId: result.jobId
+                } }, failure === "server-checkpoint" ? 503 : 408));
+            } else fetch.mockResolvedValueOnce(proxyJson(result));
+            vi.stubGlobal("fetch", fetch);
+            const client = new WorkfrontClient({ ...tenantSettings, imsOrgId: tenantContext.imsOrgId });
+            await client.getTenantSubmissionContext(true);
+            const onUpdate = vi.fn();
+            await expect(client.uploadDocument("c".repeat(32), file, "art.png", { submissionId, target, onUpdate }))
+                .rejects.toMatchObject({ code: "INLINE_UPLOAD_OUTCOME_UNKNOWN", reconciliationRequired: true });
+            if (failure === "server-checkpoint" || failure === "gateway-timeout") {
+                expect(onUpdate).toHaveBeenLastCalledWith({ submissionId, transferId: submissionId, jobId: result.jobId });
+            } else expect(onUpdate).toHaveBeenLastCalledWith({ submissionId, transferId: submissionId });
+            expect(fetch).toHaveBeenCalledTimes(2);
+        }
+    );
+
+    it.each(["missing-document", "attachment-unknown"])("never falls back to browser attachment after an opted-in job (%s)", async failure => {
+        const context = { ...tenantContext, upload: {
+            ...tenantContext.upload, concurrency: { perUser: 3, perTenant: 6 }, workerAttachment: true
+        } };
+        const status = failure === "missing-document" ? completed : {
+            ...completed, state: "outcomeUnknown",
+            error: { code: "VERSION_OUTCOME_UNKNOWN", message: "Reconcile this attachment.", reconciliationRequired: true }
+        };
+        const fetch = vi.fn().mockResolvedValueOnce(proxyJson(context))
+            .mockResolvedValueOnce(proxyJson(prepared)).mockResolvedValueOnce(new Response(null, { status: 201 }))
+            .mockResolvedValueOnce(proxyJson(dispatched)).mockResolvedValueOnce(proxyJson(status));
+        vi.stubGlobal("fetch", fetch);
+        const client = new WorkfrontClient({ ...tenantSettings, imsOrgId: tenantContext.imsOrgId });
+        await client.getTenantSubmissionContext(true);
+        await expect(client.uploadDocument("c".repeat(32), file, "art.png"))
+            .rejects.toMatchObject({ reconciliationRequired: true });
+        expect(fetch).toHaveBeenCalledTimes(5);
+    });
+
     it("attaches tenant uploads through the narrow operation only and never sends handles or generic DOCU writes", async () => {
         const document = { ID: "d".repeat(32), currentVersionID: "e".repeat(32) };
         const fetch = uploadFetch().mockResolvedValueOnce(proxyJson(document));

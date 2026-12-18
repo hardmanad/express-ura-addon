@@ -93,7 +93,7 @@ export async function provisionTenantSubscriptions(
 
 async function authenticateTenantAction(
     oauth: Pick<AddOnSDKAPI["app"]["oauth"], "authorize">, host: string,
-    operation: "registerTenantConnection" | "connectTenant"
+    operation: "registerTenantConnection" | "connectTenant" | "connectTenantOrganization"
 ) {
     const canonicalHost = canonicalWorkfrontHost(host);
     const token = await authenticatePanel(oauth);
@@ -102,7 +102,8 @@ async function authenticateTenantAction(
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${token.access_token}` },
         body: JSON.stringify({ operation, host: canonicalHost })
-    }, z.object({ requestId: z.string().min(1), data: tenantConnectionSchema }).strict());
+    }, z.object({ requestId: z.string().min(1), data: tenantConnectionSchema }).strict(),
+    operation === "connectTenantOrganization" ? 150_000 : undefined);
     if (report.data.workfrontHost !== canonicalHost) {
         throw new IntegrationError("The registered connection does not match the supplied Workfront instance.", "INVALID_RESPONSE");
     }
@@ -118,7 +119,20 @@ export async function registerTenantConnection(
 export async function connectRegisteredTenant(
     oauth: Pick<AddOnSDKAPI["app"]["oauth"], "authorize">, host: string
 ): Promise<TenantUserConnection> {
-    const { token, receivedAt, report } = await authenticateTenantAction(oauth, host, "connectTenant");
+    return connectTenant(oauth, host, "connectTenant");
+}
+
+export async function connectTenantOrganization(
+    oauth: Pick<AddOnSDKAPI["app"]["oauth"], "authorize">, host: string
+): Promise<TenantUserConnection> {
+    return connectTenant(oauth, host, "connectTenantOrganization");
+}
+
+async function connectTenant(
+    oauth: Pick<AddOnSDKAPI["app"]["oauth"], "authorize">, host: string,
+    operation: "connectTenant" | "connectTenantOrganization"
+): Promise<TenantUserConnection> {
+    const { token, receivedAt, report } = await authenticateTenantAction(oauth, host, operation);
     return {
         report,
         settings: { ...validateConnection({

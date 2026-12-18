@@ -5,13 +5,40 @@ import { errorMessage, IntegrationError } from "../services/http";
 import type { DocumentReceipts, VersionGroups } from "../services/receipts";
 import type { VersioningClient } from "../services/versioning";
 
-export const documentAccessMessage = "This file has been exported to Workfront, but you don't have permission to access it. Please contact a system administrator for help with permissions.";
+export const documentAccessMessage = "This document is unavailable. It may have been deleted, or your access may have changed.";
 
 export function isDocumentAccessError(error: unknown): boolean {
     return error instanceof IntegrationError && [
         "DOCUMENT_VERSION_NOT_FOUND", "WORKFRONT_NOT_FOUND", "SUBMISSION_GROUP_NOT_FOUND", "HTTP_404",
         "UPSTREAM_PERMISSION_DENIED", "WORKFRONT_PERMISSION_DENIED", "TENANT_DOCUMENT_NOT_TRACKED", "HTTP_403"
     ].includes(error.code);
+}
+
+export async function loadDocumentStatuses<T>(options: {
+    documentIds: string[];
+    concurrency: number;
+    isCurrent: () => boolean;
+    load: (documentId: string) => Promise<T>;
+    onLoaded: (documentId: string, value: T) => void;
+    onError: (documentId: string, error: unknown) => void;
+}) {
+    if (!Number.isInteger(options.concurrency) || options.concurrency < 1 || options.concurrency > 50) {
+        throw new Error("Status concurrency must be an integer between 1 and 50.");
+    }
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(options.concurrency, options.documentIds.length) }, async () => {
+        while (options.isCurrent() && next < options.documentIds.length) {
+            const documentId = options.documentIds[next++]!;
+            let value: T;
+            try {
+                value = await options.load(documentId);
+            } catch (error) {
+                if (options.isCurrent()) options.onError(documentId, error);
+                continue;
+            }
+            if (options.isCurrent()) options.onLoaded(documentId, value);
+        }
+    }));
 }
 
 export async function loadSubmissionHistory(options: {
@@ -27,8 +54,9 @@ export async function loadSubmissionHistory(options: {
     const failures: string[] = [];
     let unavailableGroups = false;
     await ensureCurrent(history.context.expressDocumentId);
+    const references = settings.workfrontTokenType === "Bearer" ? await groups.references() : [];
     if (settings.workfrontTokenType === "Bearer") {
-        for (const reference of (await groups.references()).filter(item => receiptMatchesConnection(item, settings))) {
+        for (const reference of references.filter(item => receiptMatchesConnection(item, settings))) {
             try {
                 const group = await versions.getGroup(reference.id);
                 if (group.sourceDocumentId !== history.context.expressDocumentId) {
@@ -42,5 +70,5 @@ export async function loadSubmissionHistory(options: {
         }
     }
     await ensureCurrent(history.context.expressDocumentId);
-    return { history, groups: loaded, failures, unavailableGroups, changed: false };
+    return { history, groups: loaded, references, failures, unavailableGroups, changed: false };
 }

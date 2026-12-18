@@ -6,7 +6,8 @@ export class IntegrationError extends Error {
         readonly code: string,
         readonly reconciliationRequired = false,
         readonly requestId?: string,
-        readonly jobId?: string
+        readonly jobId?: string,
+        readonly status?: number
     ) {
         super(message);
         this.name = "IntegrationError";
@@ -63,12 +64,13 @@ export async function requestJson<T>(
                 parsed.data.error.code,
                 parsed.data.error.reconciliationRequired,
                 parsed.data.requestId,
-                parsed.data.error.jobId
+                parsed.data.error.jobId,
+                response.status
             );
         }
         throw new IntegrationError(
             `The service rejected the request (HTTP ${response.status}).`,
-            `HTTP_${response.status}`
+            `HTTP_${response.status}`, false, undefined, undefined, response.status
         );
     }
     const parsed = schema.safeParse(body);

@@ -5,8 +5,8 @@ import type { AddOnSDKAPI } from "@adobe/ccweb-add-on-sdk-types/iframe-ui";
 import { AppEvent } from "https://express.adobe.com/static/add-on-sdk/sdk.js";
 import type { ConnectionSettings } from "../config";
 import type { ApprovalTemplate, TemplateSummary } from "../contracts/approvals";
-import { receiptMatchesConnection, type SubmissionReceipt } from "../contracts/receipts";
-import { isPageExport, type SubmissionGroup, type VersionContext } from "../contracts/versioning";
+import { receiptMatchesConnection, type SubmissionReceipt, type ReceiptContext } from "../contracts/receipts";
+import { isPageExport, type SubmissionGroup, type VersionContext, type GroupReference } from "../contracts/versioning";
 import { ApprovalProxyClient } from "../services/approval-proxy";
 import { ExpressService } from "../services/express";
 import { errorMessage } from "../services/http";
@@ -14,13 +14,16 @@ import { DocumentReceipts, VersionGroups } from "../services/receipts";
 import { VersioningClient } from "../services/versioning";
 import { WorkfrontClient } from "../services/workfront";
 import { canRecallTogether, planVersionUpdate, recallGroupApprovals, resumeVersionGroup, submitVersionGroup } from "../workflows/versioning";
-import { documentAccessMessage, loadSubmissionHistory } from "../workflows/submission-history";
+import { documentAccessMessage, loadDocumentStatuses, loadSubmissionHistory } from "../workflows/submission-history";
 import { clearDeletedDocument, collectDocumentLinks, confirmedDocumentDeletion,
     readDocumentDeletions, type DocumentDeletion, type DocumentLink } from "../workflows/document-links";
 import type { SubmissionItem } from "../workflows/submit";
 import SubmissionResults from "./SubmissionResults";
+import type { PreparationPhase } from "./SubmissionChecklist";
 import LoadingIndicator from "./LoadingIndicator";
-import { DocumentDeletionConsent, DocumentLookupMessage, submissionLookupError, type DocumentLookupStatus } from "./DocumentDeletion";
+import ReconnectPreviousSubmissions from "./ReconnectPreviousSubmissions";
+import { recoveryBundles } from "../workflows/reconnect";
+import { DocumentDeletionConsent, PreviousDocumentLinkConsent, DocumentLookupMessage, submissionLookupError, type DocumentLookupStatus } from "./DocumentDeletion";
 
 export function MultiPageNotice({ multiPage, aggregate = false }: { multiPage: boolean; aggregate?: boolean }) {
     if (!multiPage) return null;
@@ -34,7 +37,7 @@ export function VersionActions({ context, busy, onRecall }: {
 }) {
     return <div className="version-status">
         <p role="status">
-            {context.version && <><strong>Workfront Version:</strong> {context.version}<br /></>}
+            <strong>Workfront Version:</strong> {context.version.trim() || "Not reported"}<br />
             <strong>Approval Status:</strong> {context.approvalExists ? context.status ?? "unavailable" : "No pending approval"}
         </p>
         {onRecall && context.blockedReason && <p className="hint error">{context.blockedReason}</p>}
@@ -98,6 +101,8 @@ export default function SubmissionVersions({ sdk, settings, revision, onOpen, on
     const receipts = useMemo(() => new DocumentReceipts(sdk), [sdk]);
     const express = useMemo(() => new ExpressService(sdk), [sdk]);
     const [saved, setSaved] = useState<SubmissionGroup[]>([]);
+    const [groupReferences, setGroupReferences] = useState<GroupReference[]>([]);
+    const [connectionReviewOpen, setConnectionReviewOpen] = useState(false);
     const [legacy, setLegacy] = useState<SubmissionReceipt[]>([]);
     const [contexts, setContexts] = useState<Record<string, VersionContext>>({});
     const [contextErrors, setContextErrors] = useState<Record<string, DocumentLookupStatus>>({});
@@ -111,6 +116,9 @@ export default function SubmissionVersions({ sdk, settings, revision, onOpen, on
     const [links, setLinks] = useState<DocumentLink[]>([]);
     const [deletions, setDeletions] = useState<DocumentDeletion[]>([]);
     const [confirmingDeletion, setConfirmingDeletion] = useState<string>();
+    const [forgetRequest, setForgetRequest] = useState<{
+        link: DocumentLink; context: ReceiptContext; references: GroupReference[];
+    }>();
     const [historyNotice, setHistoryNotice] = useState("");
     const [cleanupError, setCleanupError] = useState("");
     const [adopting, setAdopting] = useState(false);
@@ -122,8 +130,10 @@ export default function SubmissionVersions({ sdk, settings, revision, onOpen, on
     const [historyLoading, setHistoryLoading] = useState(false);
     const [refresh, setRefresh] = useState(0);
     const [items, setItems] = useState<SubmissionItem[]>();
+    const [preparation, setPreparation] = useState<PreparationPhase>();
     const generation = useRef(0);
     const lock = useRef(false);
+    const historyContext = useRef<ReceiptContext>();
     useEffect(() => { setCleanupError(""); }, [settings]);
     useEffect(() => {
         onBusyChange?.(working);
@@ -135,9 +145,13 @@ export default function SubmissionVersions({ sdk, settings, revision, onOpen, on
             setSelected(undefined);
             setAdopting(false);
             setItems(undefined);
+            setPreparation(undefined);
             setPlan(undefined);
             setRecall(undefined);
             setConfirmingDeletion(undefined);
+            setForgetRequest(undefined);
+            historyContext.current = undefined;
+            setConnectionReviewOpen(false);
             setNotice("");
             setCleanupError("");
             onHistoryLoaded?.(false);
@@ -156,11 +170,14 @@ export default function SubmissionVersions({ sdk, settings, revision, onOpen, on
             setContextErrors({});
             setReceiptStatuses({});
             setSaved([]);
+            setGroupReferences([]);
             setLegacy([]);
             setLinks([]);
             setDeletions([]);
             setHistoryNotice("");
             setConfirmingDeletion(undefined);
+            setForgetRequest(undefined);
+            historyContext.current = undefined;
             if (!settings || !versions) {
                 setHistoryLoading(false);
                 onHistoryLoaded?.(false);
@@ -168,7 +185,7 @@ export default function SubmissionVersions({ sdk, settings, revision, onOpen, on
             }
             setHistoryLoading(true);
             try {
-                const { history, groups: loaded, failures, unavailableGroups } = await loadSubmissionHistory({
+                const { history, groups: loaded, references, failures, unavailableGroups } = await loadSubmissionHistory({
                     settings, receipts, groups, versions,
                     ensureCurrent: async sourceDocumentId => {
                         const actual = await sdk.app.document.id();
@@ -177,6 +194,12 @@ export default function SubmissionVersions({ sdk, settings, revision, onOpen, on
                         }
                     }
                 });
+                if (cancelled || current !== generation.current) return;
+                historyContext.current = history.copied ? undefined : history.context;
+                setGroupReferences(references);
+                if (references.some(reference => reference.recoveryUnavailable === "metadata_quota")) {
+                    failures.push("Some bundle recovery snapshots could not fit in Express metadata. Existing links still work, but those bundles cannot be restored after tenant deletion.");
+                }
                 if (cancelled || current !== generation.current) return;
                 setSaved(loaded);
                 if (failures.length) setError(failures.join(" "));
@@ -187,40 +210,52 @@ export default function SubmissionVersions({ sdk, settings, revision, onOpen, on
                 const ungrouped = documentLinks.filter(link => !link.groupIds.length && receiptMatchesConnection(link.reference, settings))
                     .flatMap(link => link.receipts[0] ? [link.receipts[0]] : []);
                 const readableDocuments = new Set<string>();
-                onHistoryLoaded?.(documentLinks.length > 0 || unavailableGroups || loaded.some(group => group.attempt && group.attempt.state !== "completed"));
+                onHistoryLoaded?.(documentLinks.length > 0 || references.length > 0 || unavailableGroups || loaded.some(group => group.attempt && group.attempt.state !== "completed"));
+                const workfront = new WorkfrontClient(settings);
                 try {
-                    const evidence = await readDocumentDeletions(settings, documentLinks.flatMap(link => link.references), new WorkfrontClient(settings));
+                    const evidence = await readDocumentDeletions(settings, documentLinks.flatMap(link => link.references), workfront);
                     if (!cancelled && current === generation.current) setDeletions(evidence);
                 } catch (error) {
                     if (!cancelled && current === generation.current) setError(previous =>
                         `${previous} Deletion notifications could not be checked. Metadata was kept. ${errorMessage(error)}`.trim());
                 }
-                for (const documentId of new Set(documentLinks.filter(link => receiptMatchesConnection(link.reference, settings))
-                    .map(link => link.reference.documentId))) {
-                    if (cancelled || current !== generation.current) return;
+                const documentIds = [...new Set(documentLinks.filter(link => receiptMatchesConnection(link.reference, settings))
+                    .map(link => link.reference.documentId))];
+                const isCurrent = () => !cancelled && current === generation.current;
+                if (!isCurrent()) return;
+                let concurrency = 1;
+                if (settings.tenantConnection && documentIds.length > 1) {
                     try {
+                        concurrency = (await workfront.getStatusConcurrency()).perUser;
+                    } catch (error) {
+                        if (isCurrent()) setContextErrors(Object.fromEntries(documentIds.map(id => [id, submissionLookupError(error)])));
+                        return;
+                    }
+                }
+                await loadDocumentStatuses({ documentIds, concurrency, isCurrent,
+                    load: async documentId => {
                         if (settings.workfrontTokenType !== "Bearer") {
                             const link = documentLinks.find(item => item.reference.documentId === documentId &&
                                 receiptMatchesConnection(item.reference, settings))!;
                             const approval = await new ApprovalProxyClient(settings).getApproval(link.reference.documentVersionId);
-                            if (!cancelled && current === generation.current) setReceiptStatuses(previous => ({
-                                ...previous, [documentId]: approval.approvalExists
-                                    ? `Approval status: ${approval.status ?? "unavailable"}` : "No approval workflow found"
-                            }));
-                            continue;
+                            return approval.approvalExists
+                                ? `Approval status: ${approval.status ?? "unavailable"}` : "No approval workflow found";
                         }
-                        const context = await versions.context(documentId);
+                        return versions.context(documentId);
+                    },
+                    onLoaded: (documentId, value) => {
+                        if (typeof value === "string") {
+                            setReceiptStatuses(previous => ({ ...previous, [documentId]: value }));
+                            return;
+                        }
                         readableDocuments.add(documentId);
-                        if (!cancelled && current === generation.current) setContexts(previous => ({ ...previous, [documentId]: context }));
-                    } catch (error) {
-                        if (!cancelled && current === generation.current) setContextErrors(previous => ({
-                            ...previous, [documentId]: submissionLookupError(error)
-                        }));
-                    }
-                    if (!cancelled && current === generation.current) {
+                        setContexts(previous => ({ ...previous, [documentId]: value }));
                         setLegacy(ungrouped.filter(file => readableDocuments.has(file.documentId)));
-                    }
-                }
+                    },
+                    onError: (documentId, error) => setContextErrors(previous => ({
+                        ...previous, [documentId]: submissionLookupError(error)
+                    }))
+                });
             } catch (error) {
                 if (!cancelled && current === generation.current) setError(`Submission history could not be loaded. ${errorMessage(error)}`);
             } finally {
@@ -237,6 +272,7 @@ export default function SubmissionVersions({ sdk, settings, revision, onOpen, on
         setNotice("");
         setSelected(group);
         setItems(undefined);
+        setPreparation(undefined);
         setPlan(undefined);
         setChoices({});
         onOpen(true);
@@ -315,6 +351,29 @@ export default function SubmissionVersions({ sdk, settings, revision, onOpen, on
         }
     }
 
+    async function forgetPreviousLink() {
+        if (externalBusy || !settings || !forgetRequest || lock.current || historyLoading) return;
+        lock.current = true;
+        setBusy(true);
+        setCleanupError("");
+        const current = generation.current;
+        try {
+            await groups.forgetPreviousDocumentLink(forgetRequest.context, {
+                workfrontHost: settings.workfrontHost, tenantConnection: settings.tenantConnection
+            }, forgetRequest.link.references, forgetRequest.references);
+            if (current !== generation.current) return;
+            setForgetRequest(undefined);
+            setNotice("The previous document link was forgotten. No Workfront content was changed.");
+            onChanged();
+        } catch (error) {
+            if (current === generation.current) setCleanupError(`The previous document link could not be forgotten. ${errorMessage(error)}`);
+        } finally {
+            lock.current = false;
+            setBusy(false);
+            if (current === generation.current) setRefresh(value => value + 1);
+        }
+    }
+
     async function confirmDeletion(link: DocumentLink) {
         if (externalBusy || !settings || !versions || lock.current || confirmingDeletion !== link.key) return;
         lock.current = true;
@@ -348,6 +407,8 @@ export default function SubmissionVersions({ sdk, settings, revision, onOpen, on
         setBusy(true);
         setError("");
         const currentGeneration = ++generation.current;
+        setItems(undefined);
+        setPreparation("validating");
         try {
             if (selected.sourceDocumentId !== await sdk.app.document.id()) throw new Error("The Express document changed.");
             const fresh = await versions.getGroup(selected.id);
@@ -365,16 +426,20 @@ export default function SubmissionVersions({ sdk, settings, revision, onOpen, on
                 selectedTemplates[entry.artifactId] = await approvalClient.getTemplate(choices[entry.artifactId]!);
             }
             const receiptContext = (await receipts.load()).context;
-            const admission = settings.tenantConnection ? await new WorkfrontClient(settings).getTenantSubmissionContext() : undefined;
+            const workfront = new WorkfrontClient(settings);
+            const admission = settings.tenantConnection ? await workfront.getTenantSubmissionContext(true) : undefined;
+            if (currentGeneration === generation.current) setPreparation("exporting");
             const files = await express.exportFiles(selected.format, selected.scope,
                 selected.scope === "currentPage" && plan.included[0]?.pageId ? [plan.included[0].pageId] : undefined, admission?.upload);
             const latest = await express.describe("entireDocument");
             if (latest.pages.map(page => page.id).join("\0") !== description.pages.map(page => page.id).join("\0") ||
                 selected.sourceDocumentId !== await sdk.app.document.id()) throw new Error("Express pages changed during export. Review the update again.");
+            if (currentGeneration === generation.current) setPreparation("ready");
             const result = await submitVersionGroup({
                 group: { ...selected, pageCount: description.documentPageCount }, plan, files, templates: selectedTemplates,
                 versions, groups, workfrontHost: settings.workfrontHost, tenantConnection: settings.tenantConnection,
-                workfront: new WorkfrontClient(settings), approvals: approvalClient,
+                workfront, approvals: approvalClient,
+                uploadConcurrency: admission?.upload.concurrency?.perUser,
                 onUpdate: value => { if (currentGeneration === generation.current) setItems(value); },
                 onDocumentAttached: async item => {
                     if (!item.document) throw new Error("The Workfront version is missing.");
@@ -463,9 +528,13 @@ export default function SubmissionVersions({ sdk, settings, revision, onOpen, on
                 selectedTemplates[entry.artifactId] = await approvals.getTemplate(entry.templateId);
             }
             const receiptContext = (await receipts.load()).context;
+            const workfront = new WorkfrontClient(settings);
+            const admission = settings.tenantConnection && current.attempt?.items.some(item => item.state === "pending" || item.state === "failed")
+                ? await workfront.getTenantSubmissionContext(true) : undefined;
             const result = await resumeVersionGroup({
                 group: current, versions, groups, workfrontHost: settings.workfrontHost, tenantConnection: settings.tenantConnection,
-                templates: selectedTemplates, workfront: new WorkfrontClient(settings), approvals,
+                templates: selectedTemplates, workfront, approvals,
+                uploadConcurrency: admission?.upload.concurrency?.perUser,
                 onUpdate: setItems,
                 onDocumentAttached: async item => {
                     if (!item.document) throw new Error("The Workfront version is missing.");
@@ -487,7 +556,6 @@ export default function SubmissionVersions({ sdk, settings, revision, onOpen, on
                         (current.scope === "entireDocument" && before.pages.length !== expected.length))) {
                         throw new Error("Restore the update's original page set before resuming. No files were uploaded.");
                     }
-                    const admission = settings.tenantConnection ? await new WorkfrontClient(settings).getTenantSubmissionContext() : undefined;
                     const files = await express.exportFiles(current.format, current.scope,
                         entries.every(entry => entry.pageId) ? entries.map(entry => entry.pageId!) : undefined, admission?.upload);
                     const after = await express.describe("entireDocument");
@@ -508,6 +576,7 @@ export default function SubmissionVersions({ sdk, settings, revision, onOpen, on
         setSelected(undefined);
         setAdopting(false);
         setItems(undefined);
+        setPreparation(undefined);
         setPlan(undefined);
         setRecall(undefined);
         setNotice("");
@@ -520,8 +589,9 @@ export default function SubmissionVersions({ sdk, settings, revision, onOpen, on
     const blocked = recallFiles.some(file => !contexts[file.documentId]?.canAddVersion) || plan?.included.some(entry => entry.previous &&
         (!contexts[entry.previous.documentId]?.canAddVersion ||
          contexts[entry.previous.documentId]?.documentVersionId !== entry.previous.documentVersionId));
+    const previousBundles = settings ? recoveryBundles(settings, groupReferences, links.flatMap(link => link.receipts)) : [];
     if (!settings) return null;
-    if (!saved.length && !links.length && !selected && !adopting && !error && !historyNotice && !notice && !cleanupError) {
+    if (!saved.length && !links.length && !groupReferences.length && !selected && !adopting && !error && !historyNotice && !notice && !cleanupError) {
         return historyLoading ? <LoadingIndicator label="Loading saved submissions..." /> : null;
     }
     function documentDetails(link: DocumentLink) {
@@ -532,8 +602,9 @@ export default function SubmissionVersions({ sdk, settings, revision, onOpen, on
         const deletion = matches ? confirmedDocumentDeletion(link, deletions,
             Boolean(context || status) || !contextErrors[documentId]) : undefined;
         return <>
-            <a className="file-name" target="_blank" rel="noopener noreferrer"
-                href={`https://${link.reference.workfrontHost}/document/${encodeURIComponent(documentId)}/overview`}>{context?.name || link.fileName}</a>
+            {matches ? <a className="file-name" target="_blank" rel="noopener noreferrer"
+                href={`https://${link.reference.workfrontHost}/document/${encodeURIComponent(documentId)}/overview`}>{context?.name || link.fileName}</a> :
+                <strong className="file-name">{link.fileName}</strong>}
             {deletion ? null : !matches ? <p className="hint">Connect to the saved Workfront account to view this document.
                 Its customer association has not been verified for this connection.</p> :
                 context ? <VersionActions context={context} busy={busy} /> :
@@ -543,17 +614,35 @@ export default function SubmissionVersions({ sdk, settings, revision, onOpen, on
             <DocumentDeletionConsent deletion={deletion} confirming={confirmingDeletion === link.key} busy={busy || historyLoading}
                 onReview={() => setConfirmingDeletion(link.key)} onCancel={() => setConfirmingDeletion(undefined)}
                 onConfirm={() => void confirmDeletion(link)} />
+            {!matches && historyContext.current && <PreviousDocumentLinkConsent
+                confirming={forgetRequest?.link.key === link.key} busy={busy || historyLoading}
+                onReview={() => {
+                    if (!historyContext.current || busy || historyLoading) return;
+                    setForgetRequest({ link, context: historyContext.current,
+                        references: groupReferences.filter(reference => receiptMatchesConnection(reference, link.reference)) });
+                }}
+                onCancel={() => setForgetRequest(undefined)} onConfirm={() => void forgetPreviousLink()} />}
         </>;
     }
     return <section className="form-section" aria-labelledby="version-updates-heading">
         <div className="section-heading"><h2 id="version-updates-heading">Documents</h2>
-            {!selected && !adopting && <Button size="s" variant="secondary" disabled={busy || historyLoading} onClick={() => setRefresh(value => value + 1)}>Refresh status</Button>}
+            {!selected && !adopting && !connectionReviewOpen && <Button size="s" variant="secondary" disabled={busy || historyLoading} onClick={() => setRefresh(value => value + 1)}>Refresh status</Button>}
         </div>
-        {error && <p role="alert" className="error">{error}</p>}
+        {error && !preparation && <p role="alert" className="error">{error}</p>}
         {cleanupError && <p role="alert" className="error">{cleanupError}</p>}
         {historyNotice && <p className="hint">{historyNotice}</p>}
         {notice && <p role="status">{notice}</p>}
-        {busy && !selected && !adopting && !recall && <LoadingIndicator label="Resuming saved submission..." />}
+        {!selected && !adopting && !recall && previousBundles.length > 0 && <ReconnectPreviousSubmissions sdk={sdk} settings={settings}
+            key={`${settings.tenantConnection?.connectionId}:${settings.workfrontHost}`} bundles={previousBundles}
+            externalBusy={externalBusy || (busy && !connectionReviewOpen)} onOpen={open => {
+                setConnectionReviewOpen(open); onOpen(open);
+            }} onBusyChange={setBusy}
+            onDone={reconnected => {
+                if (reconnected) setNotice("The entire bundle was reconnected. No Workfront files or approvals were created.");
+                setRefresh(value => value + 1);
+                if (reconnected) onChanged();
+            }} />}
+        {busy && !selected && !adopting && !recall && !connectionReviewOpen && <LoadingIndicator label="Resuming saved submission..." />}
         {recall && <div className="result-card" role="group" aria-label="Confirm recall">
             <p>Recall all pending approvals for this submission?</p>
             <ul>{recall.contexts.filter(context => context.pending).map(context =>
@@ -588,9 +677,10 @@ export default function SubmissionVersions({ sdk, settings, revision, onOpen, on
                 <Button variant="secondary" disabled={busy} onClick={close}>Cancel</Button>
             </div>
         </> : selected ? <>
-            <h3>{items ? "Version update results" : "Review version update"}</h3>
+            <h3>{items || preparation ? "Version update results" : "Review version update"}</h3>
             <p>{selected.projectName} · {selected.format.toUpperCase()}</p>
-            {items ? <SubmissionResults items={items} busy={busy} workfrontHost={settings.workfrontHost}
+            {items || preparation ? <SubmissionResults items={items ?? []} busy={busy} workfrontHost={settings.workfrontHost}
+                preparation={preparation} preparationError={error}
                 projectName={selected.projectName} onBackToHome={close} /> : <>
                 <MultiPageNotice multiPage={selected.pageCount > 1 || (description?.documentPageCount ?? 0) > 1}
                     aggregate={!isPageExport(selected.format)} />
@@ -598,9 +688,7 @@ export default function SubmissionVersions({ sdk, settings, revision, onOpen, on
                     This group has an unfinished update. Return to history and check its saved progress before another upload.</p>}
                 <p className="hint">The project, export format and page scope stay fixed. Use New submission to choose a different destination or export layout.</p>
                 <div className="result-card">
-                {busy && !recall && <LoadingIndicator label={plan
-                    ? "Preparing files for upload..."
-                    : "Loading file details and approval templates..."} />}
+                {busy && !recall && !plan && <LoadingIndicator label="Loading file details and approval templates..." />}
                 <ul className="submission-status-list">{plan?.included.map((entry, index) => {
                     const context = entry.previous ? contexts[entry.previous.documentId] : undefined;
                     const lookupError = entry.previous ? contextErrors[entry.previous.documentId] : undefined;
@@ -634,7 +722,7 @@ export default function SubmissionVersions({ sdk, settings, revision, onOpen, on
                 </div>
             </>}
         </> : <>
-            <DocumentCards groups={saved} links={links} details={documentDetails} actions={group =>
+            {!connectionReviewOpen && <DocumentCards groups={saved} links={links} details={documentDetails} actions={group =>
                 group.files.some(file => contextErrors[file.documentId] && !contextErrors[file.documentId]?.error) ? null : <>
                 <GroupRecallActions group={group} contexts={group.files.map(file => contexts[file.documentId])} busy={busy}
                     onRecall={() => setRecall({ group, contexts: group.files.flatMap(file =>
@@ -650,8 +738,8 @@ export default function SubmissionVersions({ sdk, settings, revision, onOpen, on
                     Submit new version
                 </Button>}
                 </div>
-            </>} />
-            {legacy.length > 0 && settings.workfrontTokenType === "Bearer" &&
+            </>} />}
+            {!connectionReviewOpen && legacy.length > 0 && settings.workfrontTokenType === "Bearer" &&
                 <Button size="s" variant="secondary" disabled={busy || historyLoading} onClick={() => void startAdoption()}>Set up version updates for existing submissions</Button>}
         </>}
     </section>;

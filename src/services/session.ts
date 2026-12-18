@@ -32,11 +32,11 @@ type SavedTenant = z.infer<typeof savedTenantSchema>;
 const connections = new Map<string, ConnectionSettings>();
 const inFlight = new Map<string, Promise<ConnectionSettings>>();
 
-async function sessionRequest<T>(body: object, schema: z.ZodType<T>): Promise<T> {
+async function sessionRequest<T>(body: object, schema: z.ZodType<T>, timeoutMs?: number): Promise<T> {
     const response = await requestJson(OAUTH_SESSION_URL, {
         method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json" },
         body: JSON.stringify(body)
-    }, z.object({ requestId: z.string().min(1), data: schema }));
+    }, z.object({ requestId: z.string().min(1), data: schema }), timeoutMs);
     return response.data;
 }
 
@@ -52,9 +52,9 @@ function sameTenant(settings: ConnectionSettings, expected: Pick<SavedTenant, "w
         settings.tenantConnection?.tenantId === expected.tenantId && settings.tenantConnection?.connectionId === expected.connectionId;
 }
 
-async function requestAccess(body: object, host?: string): Promise<ConnectionSettings> {
+async function requestAccess(body: object, host?: string, timeoutMs?: number): Promise<ConnectionSettings> {
     const started = Date.now();
-    const data = await sessionRequest(body, sessionResponseSchema);
+    const data = await sessionRequest(body, sessionResponseSchema, timeoutMs);
     if (data.sessionExpiresAt > Date.now() + 30 * 24 * 60 * 60 * 1000 + 60_000) {
         throw new IntegrationError("The server returned an invalid session lifetime.", "INVALID_RESPONSE");
     }
@@ -159,12 +159,15 @@ export async function disconnectRememberedSession(storage: ClientStorage, settin
 }
 
 export async function startRememberedTenantSession(
-    oauth: Pick<AddOnSDKAPI["app"]["oauth"], "authorize">, storage: ClientStorage, host: string
+    oauth: Pick<AddOnSDKAPI["app"]["oauth"], "authorize">, storage: ClientStorage, host: string,
+    options: { setupOrganization?: boolean } = {}
 ): Promise<ConnectionSettings> {
     const key = tenantStorageKey(host);
     await disconnectRememberedTenantSession(storage, host);
     const code = await authorizeCode(oauth, OAUTH_WEB_CLIENT_ID, `${OAUTH_SCOPES} offline_access`);
-    const settings = await requestAccess({ operation: "exchangeTenant", host, ...code }, host);
+    const settings = await requestAccess({
+        operation: options.setupOrganization ? "setupTenant" : "exchangeTenant", host, ...code
+    }, host, options.setupOrganization ? 150_000 : undefined);
     const saved = savedTenantSchema.parse({
         sessionId: settings.oauthSessionId, sessionExpiresAt: settings.oauthSessionExpiresAt,
         clientId: OAUTH_WEB_CLIENT_ID, workfrontHost: settings.workfrontHost,
@@ -181,8 +184,10 @@ export async function startRememberedTenantSession(
     return settings;
 }
 
-export async function rememberedTenantHost(storage: ClientStorage): Promise<string | undefined> {
+export async function rememberedTenantHost(storage: ClientStorage): Promise<string | null | undefined> {
     const active = await storage.getItem(LAST_TENANT_KEY);
+    // An explicit empty selection prevents legacy discovery from switching accounts.
+    if (active === false) return null;
     if (active !== undefined) {
         const parsed = hostSchema.safeParse(active);
         if (!parsed.success) throw new IntegrationError("The saved Workfront address is invalid. Sign in again.", "SESSION_INVALID");
@@ -248,5 +253,6 @@ export async function forgetTenantBrowserReference(storage: ClientStorage, host:
     const saved = savedTenantSchema.safeParse(raw);
     if (saved.success) connections.delete(saved.data.sessionId);
     await storage.removeItem(key);
-    if (await storage.getItem(LAST_TENANT_KEY) === host) await storage.removeItem(LAST_TENANT_KEY);
+    const active = await storage.getItem(LAST_TENANT_KEY);
+    if (active === host || active === undefined || active === null) await storage.setItem(LAST_TENANT_KEY, false);
 }

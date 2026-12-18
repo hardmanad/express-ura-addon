@@ -4,13 +4,18 @@ import { describe, expect, it, vi } from "vitest";
 import type { AddOnSDKAPI } from "@adobe/ccweb-add-on-sdk-types/iframe-ui";
 import type { SubmissionItem } from "../src/workflows/submit";
 import { WorkfrontClient } from "../src/services/workfront";
+import { VersioningClient } from "../src/services/versioning";
+import { ApprovalProxyClient } from "../src/services/approval-proxy";
+import { DocumentReceipts, VersionGroups } from "../src/services/receipts";
 import ProjectSearch from "../src/components/ProjectSearch";
 import SubmissionResults from "../src/components/SubmissionResults";
 import { submissionLookupError, DocumentDeletionConsent, DocumentLookupMessage } from "../src/components/DocumentDeletion";
 import { IntegrationError } from "../src/services/http";
 import SubmissionVersions, { DocumentCards, GroupRecallActions, MultiPageNotice, VersionActions } from "../src/components/SubmissionVersions";
 import { collectDocumentLinks } from "../src/workflows/document-links";
-import type { SubmissionGroup } from "../src/contracts/versioning";
+import type { SubmissionGroup, GroupReference } from "../src/contracts/versioning";
+import ReconnectPreviousSubmissions from "../src/components/ReconnectPreviousSubmissions";
+import { recoveryBundles } from "../src/workflows/reconnect";
 import ConnectionSettings, { ConnectedWorkfront, MultiTenantConnection, SignInDiagnosticResults } from "../src/components/ConnectionSettings";
 import type { SignInDiagnosticReport } from "../src/services/diagnostics";
 import * as diagnostics from "../src/services/diagnostics";
@@ -21,15 +26,32 @@ import { TenantSetupResults, TenantSetupFailure, TenantRegistrationResults, Tena
 import { SubscriptionHealthView } from "../src/components/SubscriptionHealth";
 import type { TenantSubscriptionHealth, TenantSubscriptionStatus } from "../src/contracts/tenancy";
 import defaultDeployment from "../src/deployment.defaults.json";
+import OrganizationDisabled from "../src/components/OrganizationDisabled";
+import * as organizationDeletion from "../src/services/organization-deletion";
+import type { OrganizationDeletionContext } from "../src/contracts/organization-deletion";
 
 const buttonActions = vi.hoisted(() => new Map<string, () => void | Promise<void>>());
 const startupEffects = vi.hoisted(() => ({ current: undefined as React.EffectCallback[] | undefined }));
 const initialConnection = vi.hoisted(() => ({ current: undefined as import("../src/config").ConnectionSettings | undefined }));
 const initialDisabled = vi.hoisted(() => ({ host: undefined as string | undefined, calls: 0 }));
+// Preserve state and refs between server-rendered interaction snapshots.
+const versionPanelState = vi.hoisted(() => ({
+    current: undefined as { values: Map<number, unknown>; index: number } | undefined
+}));
 
 vi.mock("react", async importOriginal => {
     const actual = await importOriginal<typeof import("react")>();
     return { ...actual, useState: <S,>(initial?: S | (() => S)) => {
+        if (versionPanelState.current) {
+            const state = versionPanelState.current;
+            const index = state.index++;
+            if (!state.values.has(index)) state.values.set(index,
+                typeof initial === "function" ? (initial as () => S)() : initial);
+            return [state.values.get(index) as S, (next: S | ((previous: S) => S)) => {
+                state.values.set(index, typeof next === "function"
+                    ? (next as (previous: S) => S)(state.values.get(index) as S) : next);
+            }];
+        }
         if (initialDisabled.host && initialDisabled.calls++ === 1) {
             const host = initialDisabled.host;
             initialDisabled.host = undefined;
@@ -41,6 +63,12 @@ vi.mock("react", async importOriginal => {
             return actual.useState(settings);
         }
         return actual.useState(initial);
+    }, useRef: <T,>(initial: T) => {
+        if (!versionPanelState.current) return actual.useRef(initial);
+        const state = versionPanelState.current;
+        const index = state.index++;
+        if (!state.values.has(index)) state.values.set(index, { current: initial });
+        return state.values.get(index) as React.MutableRefObject<T>;
     }, useEffect: (effect: React.EffectCallback, dependencies?: React.DependencyList) => {
         if (startupEffects.current) startupEffects.current.push(effect);
         else actual.useEffect(effect, dependencies);
@@ -201,8 +229,9 @@ describe("mode-specific sign-in experience", () => {
                 const html = renderToStaticMarkup(<SelectedConnection sdk={sdk} onConnect={vi.fn()} developerMode />);
                 if (serviceMode === "multiTenant") {
                     expect(html).toContain("Connect your Workfront instance");
-                    expect(html.indexOf("Sign in to registered instance")).toBeLessThan(html.indexOf("<details"));
-                    expect(html).toContain("Set up a new Workfront instance (administrator only)");
+                    expect(html).toContain("Sign in to registered instance");
+                    expect(html).not.toContain("Set up a new Workfront instance (administrator only)");
+                    expect(html).not.toContain("Connect organization</button>");
                     for (const label of ["Check panel-only sign-in", "Developer connection", "Remember this browser for up to 30 days",
                         "Open experimental submission form", "experimental", 'id="workfront-token"']) expect(html).not.toContain(label);
                 } else {
@@ -213,6 +242,172 @@ describe("mode-specific sign-in experience", () => {
                 }
             }
         } finally { vi.unstubAllGlobals(); vi.resetModules(); }
+    });
+});
+
+describe("deleted tenant fresh customer setup", () => {
+    it.each(["FIRST_TIME_RESET", "TENANT_NOT_CONFIGURED", "SESSION_EXPIRED", "SESSION_INVALID", "NETWORK_ERROR"])(
+        "restores the appropriate onboarding after %s", async code => {
+            let cleanup: ReturnType<React.EffectCallback>;
+            try {
+                vi.stubGlobal("__ADDON_DEPLOYMENT__", { ...defaultDeployment, serviceMode: "multiTenant" });
+                vi.resetModules();
+                const selected = await import("../src/services/session");
+                const { IntegrationError: SelectedError } = await import("../src/services/http");
+                const host = "customer.my.workfront.adobe.com";
+                vi.spyOn(selected, "rememberedTenantHost").mockResolvedValue(code === "FIRST_TIME_RESET" ? null : host);
+                const resume = vi.spyOn(selected, "restoreRememberedTenantSession").mockRejectedValue(new SelectedError("Synthetic resume failure", code));
+                const forget = vi.spyOn(selected, "forgetTenantBrowserReference").mockResolvedValue();
+                const { default: App } = await import("../src/components/App");
+                const storage = {};
+                const authorize = vi.fn();
+                const sdk = { app: { ui: { theme: "light" }, oauth: { authorize } },
+                    instance: { clientStorage: storage } } as AddOnSDKAPI;
+                versionPanelState.current = { values: new Map(), index: 0 };
+                const effects: React.EffectCallback[] = [];
+                startupEffects.current = effects;
+                renderToStaticMarkup(<App addOnUISdk={sdk} />);
+                cleanup = effects[0]!();
+                const snapshot = () => {
+                    versionPanelState.current!.index = 0;
+                    return renderToStaticMarkup(<App addOnUISdk={sdk} />);
+                };
+                await vi.waitFor(() => expect(snapshot()).not.toContain("Restoring your Workfront connection"));
+                const html = snapshot();
+                if (code === "TENANT_NOT_CONFIGURED" || code === "FIRST_TIME_RESET") {
+                    if (code === "TENANT_NOT_CONFIGURED") expect(forget).toHaveBeenCalledExactlyOnceWith(storage, host);
+                    else {
+                        expect(forget).not.toHaveBeenCalled();
+                        expect(resume).not.toHaveBeenCalled();
+                    }
+                    expect(html).toContain("Start with new customer setup");
+                    expect(html).toMatch(/id="tenant-workfront-host"[^>]*value=""/);
+                    expect(html).not.toContain("Connect organization</button>");
+                    expect(html).not.toContain("Synthetic resume failure");
+                    expect(html).not.toContain("time to sign in again");
+                } else {
+                    expect(forget).not.toHaveBeenCalled();
+                    expect(html).toContain("Synthetic resume failure");
+                    expect(html).toContain('value="customer"');
+                    expect(html).toContain("Sign in again");
+                    expect(html).not.toContain("Start with new customer setup");
+                }
+                expect(authorize).not.toHaveBeenCalled();
+            } finally {
+                if (typeof cleanup === "function") cleanup();
+                versionPanelState.current = undefined; startupEffects.current = undefined;
+                vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.resetModules();
+            }
+        });
+
+    it.each([false, true])("preserves the entered subdomain when unregistered sign-in opens setup (cleanup failure: %s)", async cleanupFails => {
+        const host = "customer.my.workfront.adobe.com";
+        const storage = {};
+        const oauth = { authorize: vi.fn() };
+        const sdk = { app: { oauth }, instance: { clientStorage: storage } } as AddOnSDKAPI;
+        const onUnregistered = vi.fn();
+        const onConnect = vi.fn();
+        vi.spyOn(sessions, "startRememberedTenantSession").mockRejectedValue(
+            new IntegrationError("An administrator must register this instance first.", "TENANT_NOT_CONFIGURED"));
+        const forget = vi.spyOn(sessions, "forgetTenantBrowserReference");
+        if (cleanupFails) forget.mockRejectedValue(new Error("Synthetic browser storage failure"));
+        else forget.mockResolvedValue();
+        const register = vi.spyOn(tenantSetup, "registerTenantConnection");
+        const check = vi.spyOn(tenantSetup, "beginTenantSetup");
+        versionPanelState.current = { values: new Map(), index: 0 };
+        const snapshot = () => {
+            versionPanelState.current!.index = 0;
+            buttonActions.clear();
+            return renderToStaticMarkup(<MultiTenantConnection sdk={sdk} onConnect={onConnect}
+                onUnregistered={onUnregistered} initialHost={host} signInRequired />);
+        };
+        try {
+            snapshot();
+            await buttonActions.get("Sign in again")!();
+            expect(forget).toHaveBeenCalledExactlyOnceWith(storage, host);
+            const html = snapshot();
+            if (cleanupFails) {
+                expect(html).toContain("Synthetic browser storage failure");
+                expect(html).not.toContain("Start with new customer setup");
+                expect(onUnregistered).not.toHaveBeenCalled();
+            } else {
+                expect(html).toContain("Connect your organization");
+                expect(html).toContain('class="connection-instance">customer.my.workfront.adobe.com');
+                expect(html).not.toContain('id="tenant-workfront-host"');
+                expect(html).not.toContain("Sign in to registered instance</button>");
+                expect(html).not.toContain("Sign in and check administrator setup");
+                expect(html).not.toContain("Sign in and set up deletion subscriptions");
+                expect(html.match(/>Connect organization<\/button>/g)).toHaveLength(1);
+                expect(html).not.toContain("time to sign in again");
+                expect(html).not.toContain("TENANT_NOT_CONFIGURED");
+                expect(onUnregistered).toHaveBeenCalledOnce();
+            }
+            expect(onConnect).not.toHaveBeenCalled();
+            expect(register).not.toHaveBeenCalled();
+            expect(check).not.toHaveBeenCalled();
+            expect(oauth.authorize).not.toHaveBeenCalled();
+            if (!cleanupFails) {
+                await buttonActions.get("Change instance or account")!();
+                expect(snapshot()).toMatch(/id="tenant-workfront-host"[^>]*value="customer"/);
+            }
+        } finally { versionPanelState.current = undefined; vi.restoreAllMocks(); }
+    });
+
+    it.each([
+        { completed: false, automatic: false, cleanupFails: false },
+        { completed: false, automatic: true, cleanupFails: false },
+        { completed: true, automatic: true, cleanupFails: false },
+        { completed: false, automatic: true, cleanupFails: true }
+    ])("forgets accepted deletion without hiding cleanup ($completed complete; automatic: $automatic; storage failure: $cleanupFails)", async ({ completed, automatic, cleanupFails }) => {
+        const host = "customer.my.workfront.adobe.com";
+        const job = {
+            jobId: "550e8400-e29b-41d4-a716-446655440000", message: "Synthetic cleanup",
+            blockers: [], retryAllowed: false
+        };
+        const context: OrganizationDeletionContext = completed ? {
+            disabled: true, systemAdmin: true, workfrontHost: host, imsOrgId: "1".repeat(24) + "@AdobeOrg",
+            removed: true, reconnectAllowed: true,
+            deletion: { supported: true, consentRequired: false, retentionDays: 30,
+                job: { ...job, blockers: [], status: "complete", phase: "completed" } }
+        } : {
+            disabled: true, systemAdmin: true, workfrontHost: host, imsOrgId: "1".repeat(24) + "@AdobeOrg",
+            tenantId: "tenant-synthetic-aaaaaaaa", connectionId: "connection-synthetic-aaaaaaaa",
+            revision: "a".repeat(64),
+            deletion: { supported: true, consentRequired: false, retentionDays: 30,
+                job: { ...job, status: "running", phase: "removing_database", automatic,
+                    removeBy: "2026-12-19T16:30:00.000Z" } }
+        };
+        const getContext = vi.fn().mockResolvedValue(context);
+        const start = vi.fn();
+        vi.spyOn(organizationDeletion, "createOrganizationDeletionClient").mockReturnValue({ getContext, start });
+        const onLeave = vi.fn().mockResolvedValue(undefined);
+        const onAccountDeleted = vi.fn();
+        if (cleanupFails) onAccountDeleted.mockRejectedValue(new Error("Synthetic browser storage failure"));
+        else onAccountDeleted.mockResolvedValue(undefined);
+        versionPanelState.current = { values: new Map(), index: 0 };
+        const snapshot = () => {
+            versionPanelState.current!.index = 0;
+            buttonActions.clear();
+            return renderToStaticMarkup(<OrganizationDisabled host={host} oauth={{ authorize: vi.fn() }}
+                onLeave={onLeave} onAccountDeleted={onAccountDeleted} />);
+        };
+        try {
+            snapshot();
+            await buttonActions.get("Sign in to verify administrator access")!();
+            const html = snapshot();
+            const label = completed ? "Start new customer setup" : automatic ? "Return to sign in" : "Leave removal for now";
+            expect(html).toContain(label);
+            if (completed || automatic) expect(onAccountDeleted).toHaveBeenCalledOnce();
+            else expect(onAccountDeleted).not.toHaveBeenCalled();
+            if (cleanupFails) {
+                expect(html).toContain("Synthetic browser storage failure");
+                expect(html).toContain("Organization add-on account deleted");
+                expect(html).not.toContain("Delete organization and add-on data");
+            }
+            await buttonActions.get(label)!();
+            expect(onLeave).toHaveBeenCalledExactlyOnceWith(completed || automatic);
+            expect(start).not.toHaveBeenCalled();
+        } finally { versionPanelState.current = undefined; vi.restoreAllMocks(); }
     });
 });
 
@@ -512,37 +707,47 @@ describe("multi-tenant administrator preflight", () => {
         expect(html).toContain("Complete deletion subscription setup below");
         expect(html).toContain("sign in above to open the submission panel");
     });
-    it("requires explicit administrator consent for provisioning and locks all competing sign-ins", async () => {
+    it("uses one explicit organization action, preserves remembered sign-in and allows safe reconciliation after failure", async () => {
         let fail: ((error: Error) => void) | undefined;
-        const provision = vi.spyOn(tenantSetup, "provisionTenantSubscriptions").mockReturnValue(
+        const connect = vi.spyOn(sessions, "startRememberedTenantSession").mockRejectedValueOnce(
+            new IntegrationError("Not registered", "TENANT_NOT_CONFIGURED")).mockImplementationOnce(() =>
             new Promise((resolve, reject) => { fail = reject; }));
-        const connect = vi.spyOn(tenantSetup, "connectRegisteredTenant");
+        vi.spyOn(sessions, "forgetTenantBrowserReference").mockResolvedValue();
+        const provision = vi.spyOn(tenantSetup, "provisionTenantSubscriptions");
         const preflight = vi.spyOn(tenantSetup, "beginTenantSetup");
-        const remember = vi.spyOn(sessions, "startRememberedSession");
         const onConnect = vi.fn();
         const oauth = { authorize: vi.fn<AddOnSDKAPI["app"]["oauth"]["authorize"]>() };
-        try {
-            vi.spyOn(tenantSetup, "workfrontHostFromSubdomain").mockReturnValue("customer.my.workfront.adobe.com");
+        const storage = {};
+        const host = "customer.my.workfront.adobe.com";
+        versionPanelState.current = { values: new Map(), index: 0 };
+        const snapshot = () => {
+            versionPanelState.current!.index = 0;
             buttonActions.clear();
-            const html = renderToStaticMarkup(<MultiTenantConnection sdk={{ app: { oauth } } as AddOnSDKAPI} onConnect={onConnect} />);
-            expect(html).toContain("This changes subscription configuration, not documents");
+            return renderToStaticMarkup(<MultiTenantConnection sdk={{ app: { oauth }, instance: {
+                clientStorage: storage } } as AddOnSDKAPI} initialHost={host} onConnect={onConnect} />);
+        };
+        try {
+            snapshot();
+            const signIn = buttonActions.get("Sign in to registered instance")!;
+            await signIn();
+            const html = snapshot();
+            expect(html).toContain("No Express files or Workfront documents are changed");
+            expect(connect).toHaveBeenCalledTimes(1);
+            const click = buttonActions.get("Connect organization")!;
+            const pending = click();
+            await click();
+            await signIn();
+            expect(connect).toHaveBeenCalledTimes(2);
+            expect(connect).toHaveBeenLastCalledWith(oauth, storage, host, { setupOrganization: true });
             expect(provision).not.toHaveBeenCalled();
-            const click = buttonActions.get("Sign in and set up deletion subscriptions");
-            expect(click).toBeDefined();
-            const pending = click?.();
-            await click?.();
-            await buttonActions.get("Connect to Workfront")?.();
-            await buttonActions.get("Sign in to registered instance")?.();
-            await buttonActions.get("Sign in and check administrator setup")?.();
-            expect(provision).toHaveBeenCalledExactlyOnceWith(oauth, "customer.my.workfront.adobe.com");
-            expect(connect).not.toHaveBeenCalled();
             expect(preflight).not.toHaveBeenCalled();
-            expect(remember).not.toHaveBeenCalled();
             expect(onConnect).not.toHaveBeenCalled();
             fail?.(new Error("Synthetic unknown provisioning outcome"));
             await pending;
+            expect(snapshot()).toContain("Synthetic unknown provisioning outcome");
+            expect(buttonActions.has("Connect organization")).toBe(true);
         } finally {
-            vi.restoreAllMocks();
+            versionPanelState.current = undefined; vi.restoreAllMocks();
         }
     });
     it("shows actual delivery independently per subscription, never as overall submission readiness", () => {
@@ -600,54 +805,37 @@ describe("multi-tenant administrator preflight", () => {
         expect(html).toContain("delivery remains unverified");
         expect(html).toContain("setup-request");
     });
-    it("locks normal sign-in and diagnostics during discovery without connecting or touching remembered sessions", async () => {
-        let finish: ((report: tenantSetup.TenantSetupReport) => void) | undefined;
-        const discovery = vi.spyOn(tenantSetup, "beginTenantSetup").mockReturnValue(
-            new Promise(resolve => { finish = resolve; }));
-        const diagnostic = vi.spyOn(diagnostics, "runSignInDiagnostic").mockRejectedValue(new Error("Unexpected diagnostic"));
-        const remember = vi.spyOn(sessions, "startRememberedSession").mockRejectedValue(new Error("Unexpected session"));
-        const disconnect = vi.spyOn(sessions, "disconnectRememberedSession").mockResolvedValue();
+    it("tells an unregistered non-admin to contact an administrator without offering setup actions", async () => {
+        const discovery = vi.spyOn(tenantSetup, "beginTenantSetup");
+        const remember = vi.spyOn(sessions, "startRememberedTenantSession").mockRejectedValue(
+            new IntegrationError("Contact an administrator", "TENANT_SETUP_ADMIN_REQUIRED"));
+        vi.spyOn(sessions, "forgetTenantBrowserReference").mockResolvedValue();
+        const configure = vi.spyOn(tenantSetup, "connectTenantOrganization");
         const onConnect = vi.fn();
         const oauth = { authorize: vi.fn<AddOnSDKAPI["app"]["oauth"]["authorize"]>() };
-        try {
-            vi.spyOn(tenantSetup, "workfrontHostFromSubdomain").mockReturnValue("customer.my.workfront.adobe.com");
+        versionPanelState.current = { values: new Map(), index: 0 };
+        const snapshot = () => {
+            versionPanelState.current!.index = 0;
             buttonActions.clear();
-            const html = renderToStaticMarkup(<MultiTenantConnection sdk={{ app: { oauth } } as AddOnSDKAPI} onConnect={onConnect} />);
-            expect(html).toContain('id="tenant-workfront-host"');
-            expect(html).toContain("Enter your customer subdomain for Workfront.");
-            expect(html).toContain('placeholder="company"');
-            expect(html).toContain('id="tenant-workfront-suffix">.my.workfront.adobe.com</span>');
-            expect(html).toContain("Example: company.my.workfront.adobe.com");
-            expect(html).toContain('aria-describedby="tenant-workfront-help tenant-workfront-example tenant-workfront-suffix"');
-            expect(html.indexOf('id="tenant-workfront-host"')).toBeLessThan(html.indexOf("<details"));
-            expect(html.indexOf("Sign in to registered instance")).toBeLessThan(html.indexOf("<details"));
-            expect(html).not.toContain("experimental");
-            expect(html).not.toContain("Check panel-only sign-in");
-            expect(html).not.toContain('id="tenant-organization"');
-            const discoverClick = buttonActions.get("Sign in and check administrator setup");
-            expect(discoverClick).toBeDefined();
-            const pending = discoverClick?.();
-            await discoverClick?.();
-            await buttonActions.get("Connect to Workfront")?.();
-            await buttonActions.get("Check panel-only sign-in")?.();
-            expect(discovery).toHaveBeenCalledExactlyOnceWith(oauth, "customer.my.workfront.adobe.com");
-            expect(remember).not.toHaveBeenCalled();
-            expect(disconnect).not.toHaveBeenCalled();
-            expect(diagnostic).not.toHaveBeenCalled();
-            expect(onConnect).not.toHaveBeenCalled();
-            finish?.({
-                requestId: "setup-request", data: {
-                    verificationOnly: true, serviceMode: "multiTenant",
-                    organizationId: "000000000000000000000002@AdobeOrg", customerId: "a".repeat(32),
-                    workfrontHost: "customer.my.workfront.com", workfrontAccess: "verified",
-                    administratorAccess: "verified", customerBinding: "verified",
-                    connectionActivated: false, submissionAllowed: false, deliveryStatus: "unverified"
-                }
-            });
-            await pending;
+            return renderToStaticMarkup(<MultiTenantConnection sdk={{ app: { oauth }, instance: {
+                clientStorage: {} } } as AddOnSDKAPI} initialHost="customer.my.workfront.adobe.com" onConnect={onConnect} />);
+        };
+        try {
+            snapshot();
+            await buttonActions.get("Sign in to registered instance")!();
+            const html = snapshot();
+            expect(html).toContain("Contact your Workfront system administrator");
+            expect(html).toContain("customer.my.workfront.adobe.com");
+            expect(html).not.toContain("Connect organization</button>");
+            expect(html).not.toContain("Sign in to registered instance</button>");
+            expect(html).not.toContain("Sign in and check administrator setup");
+            expect(html).not.toContain("Sign in and set up deletion subscriptions");
+            expect(discovery).not.toHaveBeenCalled();
+            expect(configure).not.toHaveBeenCalled();
+            expect(remember).toHaveBeenCalledOnce();
             expect(onConnect).not.toHaveBeenCalled();
         } finally {
-            vi.restoreAllMocks();
+            versionPanelState.current = undefined; vi.restoreAllMocks();
         }
     });
 });
@@ -761,6 +949,420 @@ function render(value: SubmissionItem, busy = false) {
     return renderToStaticMarkup(<SubmissionResults items={[value]} busy={busy}
         projectName="Campaign project" workfrontHost="example.my.workfront.adobe.com" onNewSubmission={() => {}} />);
 }
+
+describe("whole-bundle reconnect review", () => {
+    it("blocks old bundles without complete membership rather than offering a partial restore", () => {
+        const settings = { workfrontHost: "example.my.workfront.adobe.com", proxyUrl: "https://example.adobeioruntime.net/approval-proxy",
+            workfrontToken: "synthetic-token", workfrontTokenType: "Bearer" as const,
+            tenantConnection: { tenantId: "current-tenant-aaaaaaaa", connectionId: "current-connection-aaaaaaaa" } };
+        const bundles = recoveryBundles(settings, [{
+            id: "00000000-0000-4000-8000-000000000010", workfrontHost: settings.workfrontHost,
+            tenantConnection: { tenantId: "previous-tenant-aaaaaaaa", connectionId: "previous-connection-aaaaaaaa" }
+        }], []);
+        const html = renderToStaticMarkup(<ReconnectPreviousSubmissions
+            sdk={{ app: { on: vi.fn(), off: vi.fn() } } as AddOnSDKAPI} settings={settings} bundles={bundles}
+            externalBusy={false} onOpen={vi.fn()} onBusyChange={vi.fn()} onDone={vi.fn()} />);
+        expect(html).toContain("complete original bundle membership was not saved");
+        expect(html).not.toContain("<button");
+        expect(html).not.toContain("<a ");
+    });
+
+    it.each(["verified", "denied"] as const)("offers one bundle action and waits for every document to be %s", async outcome => {
+        const settings = { workfrontHost: "example.my.workfront.adobe.com", proxyUrl: "https://example.adobeioruntime.net/approval-proxy",
+            workfrontToken: "synthetic-token", workfrontTokenType: "Bearer" as const,
+            tenantConnection: { tenantId: "current-tenant-aaaaaaaa", connectionId: "current-connection-aaaaaaaa" } };
+        const previous = { tenantId: "previous-tenant-aaaaaaaa", connectionId: "previous-connection-aaaaaaaa" };
+        const receipts = ["a", "b"].map((id, index) => ({
+            documentId: id.repeat(32), documentVersionId: "e".repeat(32),
+            submissionId: `00000000-0000-4000-8000-00000000000${index}`,
+            workfrontHost: settings.workfrontHost, tenantConnection: previous,
+            fileName: `Page ${index + 1}.jpg`, submittedAt: "2026-12-18T12:00:00Z",
+            format: "jpg" as const, scope: "entireDocument" as const
+        }));
+        const reference: GroupReference = {
+            id: "00000000-0000-4000-8000-000000000010", workfrontHost: settings.workfrontHost, tenantConnection: previous,
+            recovery: { format: "jpg", scope: "entireDocument", pageCount: 2,
+                files: receipts.map((receipt, index) => [receipt.documentId, receipt.documentVersionId, receipt.submissionId, `page-${index}`]),
+                excluded: [] }
+        };
+        const bundles = recoveryBundles(settings, [reference], receipts);
+        const context = (index: number) => ({
+            documentId: receipts[index]!.documentId, documentVersionId: "f".repeat(32),
+            projectId: "c".repeat(32), name: receipts[index]!.fileName, version: "2",
+            approvalExists: false, pending: false, canRecall: false, canAddVersion: true
+        });
+        let finish!: (value: ReturnType<typeof context>) => void;
+        let fail!: (error: Error) => void;
+        const last = new Promise<ReturnType<typeof context>>((resolve, reject) => { finish = resolve; fail = reject; });
+        const inspect = vi.spyOn(VersioningClient.prototype, "inspectAssociation").mockResolvedValueOnce(context(0)).mockReturnValueOnce(last);
+        const limits = vi.spyOn(WorkfrontClient.prototype, "getStatusConcurrency").mockResolvedValue({ perUser: 2, perTenant: 5 });
+        const sdk = { app: { on: vi.fn(), off: vi.fn(), document: {
+            id: vi.fn().mockResolvedValue("source"), title: vi.fn().mockResolvedValue("Campaign"),
+            isPresentation: vi.fn().mockResolvedValue(false),
+            getPagesMetadata: vi.fn().mockResolvedValue([0, 1].map(index => ({ id: `page-${index}`, title: `Page ${index + 1}` })))
+        } }, constants: { Range: { entireDocument: "entireDocument" } } } as AddOnSDKAPI;
+        versionPanelState.current = { values: new Map(), index: 0 };
+        const onDone = vi.fn();
+        const onOpen = vi.fn();
+        const onBusyChange = vi.fn();
+        const renderReview = () => {
+            versionPanelState.current!.index = 0;
+            buttonActions.clear();
+            return renderToStaticMarkup(<ReconnectPreviousSubmissions sdk={sdk} settings={settings} bundles={bundles}
+                externalBusy={false} onOpen={onOpen} onBusyChange={onBusyChange} onDone={onDone} />);
+        };
+        const cleanups: (() => void)[] = [];
+        try {
+            const effects: React.EffectCallback[] = [];
+            startupEffects.current = effects;
+            expect(renderReview()).toContain("Review and reconnect bundle");
+            startupEffects.current = undefined;
+            for (const effect of effects) {
+                const cleanup = effect(); if (typeof cleanup === "function") cleanups.push(cleanup);
+            }
+            buttonActions.get("Review and reconnect bundle")!();
+            await vi.waitFor(() => expect(inspect).toHaveBeenCalledTimes(2));
+            const pending = renderReview();
+            expect(pending.match(/>Reconnect entire bundle</g)).toHaveLength(1);
+            expect(pending).toMatch(/<button[^>]*disabled[^>]*>Reconnect entire bundle/);
+            expect(pending).toContain("Page 1.jpg");
+            expect(pending).toContain("Page 2.jpg");
+            if (outcome === "denied") fail(new Error("Document access denied"));
+            else finish(context(1));
+            await vi.waitFor(() => expect(renderReview()).not.toContain("<sp-progress-circle"));
+            const reviewed = renderReview();
+            if (outcome === "denied") {
+                expect(reviewed).toContain("Document access denied");
+                expect(reviewed).toMatch(/<button[^>]*disabled[^>]*>Reconnect entire bundle/);
+            } else {
+                expect(reviewed).not.toMatch(/<button[^>]*disabled[^>]*>Reconnect entire bundle/);
+            }
+            expect(onDone).not.toHaveBeenCalled();
+        } finally {
+            for (const cleanup of cleanups) cleanup();
+            versionPanelState.current = undefined; startupEffects.current = undefined;
+            inspect.mockRestore(); limits.mockRestore();
+        }
+    });
+});
+
+describe("forgetting previous document links in the panel", () => {
+    it.each(["success", "failure", "navigation"] as const)("requires confirmation and handles %s without changing current links", async outcome => {
+        const settings = {
+            workfrontHost: "example.my.workfront.adobe.com", proxyUrl: "https://example.adobeioruntime.net/approval-proxy",
+            workfrontToken: "synthetic-token", workfrontTokenType: "Bearer" as const,
+            tenantConnection: { tenantId: "current-tenant-aaaaaaaa", connectionId: "current-connection-aaaaaaaa" }
+        };
+        const previous = { tenantId: "previous-tenant-aaaaaaaa", connectionId: "previous-connection-aaaaaaaa" };
+        const oldReceipt = {
+            submissionId: "submission", documentId: "document", documentVersionId: "version",
+            workfrontHost: settings.workfrontHost, fileName: "Previous.mp4", tenantConnection: previous,
+            submittedAt: "2026-12-18T12:00:00Z", format: "mp4" as const, scope: "currentPage" as const
+        };
+        const currentReceipt = { ...oldReceipt, tenantConnection: settings.tenantConnection, fileName: "Current.mp4" };
+        const reference: GroupReference = { id: "previous-group", workfrontHost: settings.workfrontHost, tenantConnection: previous };
+        const history = { context: { expressDocumentId: "source", rootId: "root" }, copied: false,
+            collection: { version: 2 as const, expressDocumentId: "source", omitted: 0, receipts: [oldReceipt, currentReceipt] } };
+        const load = vi.spyOn(DocumentReceipts.prototype, "load").mockResolvedValue(history);
+        const references = vi.spyOn(VersionGroups.prototype, "references").mockResolvedValue([reference]);
+        const context = vi.spyOn(VersioningClient.prototype, "context").mockResolvedValue({
+            documentId: "document", documentVersionId: "version", projectId: "project", name: "Current.mp4",
+            version: "1", approvalExists: false, pending: false, canRecall: false, canAddVersion: true
+        });
+        const evidence = vi.spyOn(WorkfrontClient.prototype, "getTenantDeletionEvidence").mockResolvedValue({
+            evidence: [], automaticCleanup: false
+        });
+        const forget = vi.spyOn(VersionGroups.prototype, "forgetPreviousDocumentLink").mockImplementation(async () => {
+            if (outcome === "failure") throw new Error("Express metadata is read-only");
+            load.mockResolvedValue({ ...history, collection: { ...history.collection, receipts: [currentReceipt] } });
+            references.mockResolvedValue([]);
+        });
+        const onChanged = vi.fn();
+        const on = vi.fn<(event: unknown, listener: () => void) => void>();
+        const sdk = { app: { on, off: vi.fn(), document: { id: vi.fn().mockResolvedValue("source") } } } as AddOnSDKAPI;
+        const cleanups: (() => void)[] = [];
+        versionPanelState.current = { values: new Map(), index: 0 };
+        const snapshot = () => {
+            versionPanelState.current!.index = 0;
+            buttonActions.clear();
+            return renderToStaticMarkup(<SubmissionVersions sdk={sdk} settings={settings} revision={0}
+                onOpen={vi.fn()} onChanged={onChanged} uploadsAllowed={false} />);
+        };
+        const label = "Forget previous document link";
+        try {
+            const effects: React.EffectCallback[] = [];
+            startupEffects.current = effects;
+            snapshot();
+            startupEffects.current = undefined;
+            for (const effect of effects) {
+                const cleanup = effect();
+                if (typeof cleanup === "function") cleanups.push(cleanup);
+            }
+            await vi.waitFor(() => {
+                const html = snapshot();
+                expect(html).toContain(label);
+                expect(html).not.toContain("<sp-progress-circle");
+            });
+            expect(snapshot().match(/>Forget previous document link<\/button>/g)).toHaveLength(1);
+            expect(snapshot()).toContain("Current.mp4");
+            buttonActions.get(label)!();
+            const confirmation = snapshot();
+            expect(confirmation).toContain("for all collaborators?");
+            expect(confirmation).toContain("No Workfront documents, approvals, or current-connection links are changed");
+            expect(forget).not.toHaveBeenCalled();
+            buttonActions.get("Keep link")!();
+            expect(snapshot()).not.toContain("for all collaborators?");
+            expect(forget).not.toHaveBeenCalled();
+            buttonActions.get(label)!();
+            snapshot();
+            if (outcome === "navigation") {
+                on.mock.calls[0]![1]();
+                expect(snapshot()).not.toContain(label);
+                expect(forget).not.toHaveBeenCalled();
+                expect(onChanged).not.toHaveBeenCalled();
+                return;
+            }
+            const confirm = buttonActions.get(label)!;
+            confirm();
+            confirm();
+            await vi.waitFor(() => expect(snapshot()).toContain(outcome === "success" ?
+                "The previous document link was forgotten" : "The previous document link could not be forgotten. Express metadata is read-only"));
+            expect(forget).toHaveBeenCalledExactlyOnceWith(history.context, {
+                workfrontHost: settings.workfrontHost, tenantConnection: settings.tenantConnection
+            }, [expect.objectContaining({ documentId: oldReceipt.documentId, tenantConnection: previous })], [reference]);
+            if (outcome === "failure") {
+                expect(onChanged).not.toHaveBeenCalled();
+                expect(snapshot()).toContain("Previous.mp4");
+            } else {
+                expect(onChanged).toHaveBeenCalledOnce();
+                const cleanup = effects[effects.length - 1]!();
+                if (typeof cleanup === "function") cleanups.push(cleanup);
+                await vi.waitFor(() => {
+                    const html = snapshot();
+                    expect(html).not.toContain(label);
+                    expect(html).not.toContain("Previous.mp4");
+                    expect(html).not.toContain("Previous submission bundle");
+                    expect(html).toContain("Current.mp4");
+                });
+            }
+        } finally {
+            cleanups.forEach(cleanup => cleanup());
+            versionPanelState.current = undefined;
+            startupEffects.current = undefined;
+            for (const spy of [load, references, context, evidence, forget]) spy.mockRestore();
+        }
+    });
+});
+
+describe("concurrent panel status", () => {
+    it.each(["ready", "unavailable"] as const)("uses discovered limits and shows %s discovery outcomes", async outcome => {
+        const settings = {
+            workfrontHost: "example.my.workfront.adobe.com", proxyUrl: "https://example.adobeioruntime.net/approval-proxy",
+            workfrontToken: "synthetic-token", workfrontTokenType: "Bearer" as const,
+            tenantConnection: { tenantId: "tenant-synthetic-aaaaaaaa", connectionId: "connection-synthetic-aaaaaaaa" }
+        };
+        const group: SubmissionGroup = {
+            id: "group", sourceDocumentId: "source", projectId: "project", projectName: "Campaign project",
+            format: "jpg", scope: "entireDocument", pageCount: 4, revision: 1,
+            files: ["a", "b", "c", "d"].map(id => ({
+                artifactId: id, documentId: id, documentVersionId: `version-${id}`,
+                fileName: `${id}.jpg`, templateId: "template", submissionId: `submission-${id}`
+            }))
+        };
+        const pending = new Map<string, {
+            resolve: (value: Awaited<ReturnType<VersioningClient["context"]>>) => void;
+            reject: (error: Error) => void;
+        }>();
+        const context = vi.spyOn(VersioningClient.prototype, "context").mockImplementation(id =>
+            new Promise((resolve, reject) => pending.set(id, { resolve, reject })));
+        const discovery = vi.spyOn(WorkfrontClient.prototype, "getStatusConcurrency");
+        if (outcome === "ready") discovery.mockResolvedValue({ perUser: 2, perTenant: 5 });
+        else discovery.mockRejectedValue(new Error("Concurrency discovery failed"));
+        const getGroup = vi.spyOn(VersioningClient.prototype, "getGroup").mockResolvedValue(group);
+        const evidence = vi.spyOn(WorkfrontClient.prototype, "getTenantDeletionEvidence").mockResolvedValue({
+            evidence: [], automaticCleanup: false
+        });
+        const references = vi.spyOn(VersionGroups.prototype, "references").mockResolvedValue([
+            { id: group.id, workfrontHost: settings.workfrontHost, tenantConnection: settings.tenantConnection }
+        ]);
+        const loadReceipts = vi.spyOn(DocumentReceipts.prototype, "load").mockResolvedValue({
+            context: { expressDocumentId: "source", rootId: "root" }, copied: false, collection: undefined
+        });
+        const sdk = { app: { on: vi.fn(), off: vi.fn(), document: {
+            id: vi.fn().mockResolvedValue("source")
+        } } } as AddOnSDKAPI;
+        versionPanelState.current = { values: new Map(), index: 0 };
+        const renderPanel = () => {
+            versionPanelState.current!.index = 0;
+            return renderToStaticMarkup(<SubmissionVersions sdk={sdk} settings={settings} revision={0}
+                onOpen={vi.fn()} onChanged={vi.fn()} uploadsAllowed={false} />);
+        };
+        const cleanups: (() => void)[] = [];
+        try {
+            const effects: React.EffectCallback[] = [];
+            startupEffects.current = effects;
+            renderPanel();
+            startupEffects.current = undefined;
+            for (const effect of effects) {
+                const cleanup = effect();
+                if (typeof cleanup === "function") cleanups.push(cleanup);
+            }
+            await vi.waitFor(() => expect(discovery).toHaveBeenCalledOnce());
+            if (outcome === "unavailable") {
+                await vi.waitFor(() => expect(renderPanel().match(/Concurrency discovery failed/g)).toHaveLength(4));
+                expect(context).not.toHaveBeenCalled();
+                expect(renderPanel()).not.toContain("<sp-progress-circle");
+            } else {
+                await vi.waitFor(() => expect(context.mock.calls).toEqual([["a"], ["b"]]));
+                pending.get("b")!.resolve({ documentId: "b", documentVersionId: "version-b", projectId: "project",
+                    name: "b.jpg", version: "2", approvalExists: false, pending: false, canRecall: false, canAddVersion: true });
+                await vi.waitFor(() => expect(context).toHaveBeenCalledTimes(3));
+                expect(renderPanel()).toContain("<strong>Workfront Version:</strong> 2");
+                pending.get("c")!.reject(new Error("Document lookup failed"));
+                await vi.waitFor(() => expect(context).toHaveBeenCalledTimes(4));
+                expect(renderPanel()).toContain("Document lookup failed");
+                for (const id of ["a", "d"]) pending.get(id)!.resolve({
+                    documentId: id, documentVersionId: `version-${id}`, projectId: "project", name: `${id}.jpg`,
+                    version: "1", approvalExists: false, pending: false, canRecall: false, canAddVersion: true
+                });
+                await vi.waitFor(() => expect(renderPanel()).not.toContain("<sp-progress-circle"));
+            }
+        } finally {
+            for (const cleanup of cleanups) cleanup();
+            versionPanelState.current = undefined;
+            startupEffects.current = undefined;
+            for (const spy of [context, discovery, getGroup, evidence, references, loadReceipts]) spy.mockRestore();
+        }
+    });
+});
+
+describe("version update preparation", () => {
+    it.each(["completed", "failed"] as const)("shows live checklist progress for a %s MP4 export", async outcome => {
+        const group: SubmissionGroup = {
+            id: "group", sourceDocumentId: "source", projectId: "project", projectName: "Campaign project",
+            format: "mp4", scope: "entireDocument", pageCount: 1, revision: 1,
+            files: [{ artifactId: "artifact", documentId: "document", documentVersionId: "version-1",
+                fileName: "Campaign.mp4", templateId: "template", submissionId: "previous" }]
+        };
+        const getGroup = vi.spyOn(VersioningClient.prototype, "getGroup").mockResolvedValue(group);
+        const deletionStatus = vi.spyOn(WorkfrontClient.prototype, "getDeletionStatus").mockResolvedValue({
+            enabled: false, deleted: []
+        });
+        const context = vi.spyOn(VersioningClient.prototype, "context").mockResolvedValue({
+            documentId: "document", documentVersionId: "version-1", projectId: "project",
+            name: "Campaign.mp4", version: "1", approvalExists: false, pending: false, canRecall: false, canAddVersion: true
+        });
+        const references = vi.spyOn(VersionGroups.prototype, "references").mockResolvedValue([
+            { id: group.id, workfrontHost: "example.my.workfront.adobe.com" }
+        ]);
+        const remember = vi.spyOn(VersionGroups.prototype, "remember").mockResolvedValue(undefined);
+        const loadReceipts = vi.spyOn(DocumentReceipts.prototype, "load").mockResolvedValue({
+            context: { expressDocumentId: "source", rootId: "root" }, copied: false, collection: undefined
+        });
+        const recordReceipt = vi.spyOn(DocumentReceipts.prototype, "record").mockResolvedValue({
+            version: 1, expressDocumentId: "source", receipts: [], omitted: 0
+        });
+        const listTemplates = vi.spyOn(ApprovalProxyClient.prototype, "listTemplates").mockResolvedValue([
+            { templateId: "template", name: "Review" }
+        ]);
+        const getTemplate = vi.spyOn(ApprovalProxyClient.prototype, "getTemplate").mockResolvedValue({
+            templateId: "template", name: "Review", stages: [{ stageId: "stage", name: "Review",
+                participants: [{ participantId: "user", participantType: "USER", participantRole: "approver" }] }]
+        });
+        let finishValidation!: (value: SubmissionGroup) => void;
+        const validation = new Promise<SubmissionGroup>(resolve => { finishValidation = resolve; });
+        let finishExport!: (value: { blob: Blob }[]) => void;
+        let failExport!: (error: Error) => void;
+        const rendition = new Promise<{ blob: Blob }[]>((resolve, reject) => { finishExport = resolve; failExport = reject; });
+        const createRenditions = vi.fn().mockReturnValue(rendition);
+        let finishCheckpoint!: () => void;
+        const checkpoint = new Promise<void>(resolve => { finishCheckpoint = resolve; });
+        const saveGroup = vi.spyOn(VersioningClient.prototype, "saveGroup").mockImplementation(async value => {
+            await checkpoint;
+            return { ...value, revision: value.revision + 1 };
+        });
+        let finishUpload!: (value: Awaited<ReturnType<WorkfrontClient["uploadDocument"]>>) => void;
+        const upload = vi.spyOn(WorkfrontClient.prototype, "uploadDocument").mockReturnValue(
+            new Promise(resolve => { finishUpload = resolve; }));
+        const approval = vi.spyOn(ApprovalProxyClient.prototype, "createApproval").mockImplementation(async request => ({
+            submissionId: request.submissionId, documentVersionId: request.documentVersionId,
+            templateId: request.templateId, approvalGuid: "approval", status: "in review",
+            isEsmAsset: true, frameSyncStatus: true
+        }));
+        const sdk = { app: { on: vi.fn(), off: vi.fn(), document: {
+            id: vi.fn().mockResolvedValue("source"), title: vi.fn().mockResolvedValue("Campaign"),
+            isPresentation: vi.fn().mockResolvedValue(false), exportAllowed: vi.fn().mockResolvedValue(true),
+            getPagesMetadata: vi.fn().mockResolvedValue([{ id: "page", title: "Video",
+                hasVideoContent: true, hasTemporalContent: true, hasAudioContent: false, hasAnimatedContent: false }]),
+            createRenditions
+        } }, constants: { Range: { entireDocument: "entireDocument" },
+            RenditionFormat: { mp4: "mp4" }, RenditionIntent: { export: "export" } } } as AddOnSDKAPI;
+        versionPanelState.current = { values: new Map(), index: 0 };
+        const renderPanel = () => {
+            versionPanelState.current!.index = 0;
+            buttonActions.clear();
+            return renderToStaticMarkup(<SubmissionVersions sdk={sdk} settings={{
+                workfrontHost: "example.my.workfront.adobe.com", proxyUrl: "https://example.adobeioruntime.net/approval-proxy",
+                workfrontToken: "synthetic-token", workfrontTokenType: "Bearer"
+            }} revision={0} onOpen={vi.fn()} onChanged={vi.fn()} />);
+        };
+        try {
+            const effects: React.EffectCallback[] = [];
+            startupEffects.current = effects;
+            renderPanel();
+            startupEffects.current = undefined;
+            effects.forEach(effect => effect());
+            await vi.waitFor(() => expect(renderPanel()).toContain(">Submit new version</button>"));
+            buttonActions.get("Submit new version")!();
+            await vi.waitFor(() => expect(renderPanel()).toContain(">Submit updated files for approval</button>"));
+            getGroup.mockReturnValueOnce(validation);
+            buttonActions.get("Submit updated files for approval")!();
+            expect(renderPanel()).toContain('data-step="validation" data-state="active"');
+            expect(createRenditions).not.toHaveBeenCalled();
+            finishValidation(group);
+            await vi.waitFor(() => expect(createRenditions).toHaveBeenCalledOnce());
+            const exporting = renderPanel();
+            expect(exporting).toContain('data-step="export" data-state="active"');
+            expect(exporting).toContain('data-step="upload" data-state="pending"');
+            expect(exporting.match(/<sp-progress-circle/g)).toHaveLength(1);
+            expect(exporting).not.toContain("Preparing files for upload...");
+            expect(upload).not.toHaveBeenCalled();
+            if (outcome === "failed") {
+                failExport(new Error("Video export failed"));
+                await vi.waitFor(() => expect(renderPanel()).toContain("Video export failed"));
+                const failed = renderPanel();
+                expect(failed).toContain('data-step="export" data-state="failed"');
+                expect(failed).toContain('data-step="upload" data-state="pending"');
+                expect(failed).not.toContain("<sp-progress-circle");
+                expect(saveGroup).not.toHaveBeenCalled();
+                expect(upload).not.toHaveBeenCalled();
+                expect(approval).not.toHaveBeenCalled();
+            } else {
+                finishExport([{ blob: new Blob(["video"], { type: "video/mp4" }) }]);
+                await vi.waitFor(() => expect(saveGroup).toHaveBeenCalledOnce());
+                const saving = renderPanel();
+                expect(saving).toContain('data-step="export" data-state="complete"');
+                expect(saving).toContain('data-step="upload" data-state="pending"');
+                expect(upload).not.toHaveBeenCalled();
+                finishCheckpoint();
+                await vi.waitFor(() => expect(upload).toHaveBeenCalledOnce());
+                const uploading = renderPanel();
+                expect(uploading).toContain('data-step="export" data-state="complete"');
+                expect(uploading).toContain('data-step="upload" data-state="active"');
+                finishUpload({ ID: "document", currentVersionID: "version-2", name: "Campaign.mp4" });
+                await vi.waitFor(() => expect(renderPanel()).toContain("Sent for approval"));
+                expect(renderPanel().match(/data-state="complete"/g)).toHaveLength(4);
+            }
+            buttonActions.get("Back to home")!();
+            expect(renderPanel()).not.toContain('aria-label="Submission steps"');
+        } finally {
+            versionPanelState.current = undefined;
+            startupEffects.current = undefined;
+            for (const spy of [getGroup, deletionStatus, context, references, remember, loadReceipts, recordReceipt,
+                listTemplates, getTemplate, saveGroup, upload, approval]) spy.mockRestore();
+        }
+    });
+});
 
 describe("submission results", () => {
     it("keeps approval pending until all uploads are attached, then advances without restarting upload progress", () => {
@@ -951,6 +1553,17 @@ describe("submission results", () => {
         expect(renderToStaticMarkup(<VersionActions context={{ ...context, pending: false }} busy={false} onRecall={() => {}} />)).not.toContain("Recall Approval");
     });
 
+    it("keeps the version row visible when Workfront does not report a version number", () => {
+        const context = {
+            documentId: "document", documentVersionId: "version-2", name: "Campaign.mp4", projectId: "project",
+            version: "", approvalExists: true, status: "in review",
+            pending: true, canRecall: false, canAddVersion: false
+        };
+        const html = renderToStaticMarkup(<VersionActions context={context} busy={false} />);
+        expect(html).toContain("<strong>Workfront Version:</strong> Not reported<br/>");
+        expect(html).toContain("<strong>Approval Status:</strong> in review");
+    });
+
     it("shows page-membership messaging only for multi-page updates and never promises document deletion", () => {
         expect(renderToStaticMarkup(<MultiPageNotice multiPage={false} />)).toBe("");
         const notice = renderToStaticMarkup(<MultiPageNotice multiPage />);
@@ -963,15 +1576,16 @@ describe("submission results", () => {
     });
     it.each(["DOCUMENT_VERSION_NOT_FOUND", "WORKFRONT_NOT_FOUND", "HTTP_404", "UPSTREAM_PERMISSION_DENIED",
         "WORKFRONT_PERMISSION_DENIED", "HTTP_403", "TENANT_DOCUMENT_NOT_TRACKED"])(
-        "presents %s as friendly permission guidance rather than internal operations or a deletion claim", code => {
+        "presents %s as uncertain deletion or access guidance without confirming deletion", code => {
         const status = submissionLookupError(new IntegrationError("Version operations require your own confirmed add-on attachment.", code));
-        expect(status.text).toBe("This file has been exported to Workfront, but you don't have permission to access it. Please contact a system administrator for help with permissions.");
+        expect(status.text).toBe("This document is unavailable. It may have been deleted, or your access may have changed.");
         expect(status.error).toBeUndefined();
         const html = renderToStaticMarkup(<DocumentLookupMessage status={status} />);
         expect(html).toContain('role="status"');
         expect(html).not.toContain('class="error"');
         expect(html).not.toContain("Version operations");
-        expect(html).not.toContain("deleted");
+        expect(html).toContain("may have been deleted, or your access may have changed");
+        expect(html).not.toContain("Clear");
     });
     it("still surfaces actual service failures instead of mislabeling them as permissions", () => {
         expect(submissionLookupError(new Error("Service unavailable"))).toEqual({ text: "Service unavailable", error: true });

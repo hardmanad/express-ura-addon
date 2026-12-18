@@ -57,6 +57,23 @@ async function setupTenant() {
 }
 
 describe("remembered registered-instance sessions", () => {
+    it("uses one fresh confidential sign-in for explicit organization setup and remembers the returned bound session", async () => {
+        const { storage, values, oauth, fetch, token } = setup();
+        fetch.mockReset().mockResolvedValueOnce(data({ ...token, connection: tenantConnection }));
+        const settings = await startRememberedTenantSession(oauth, storage, tenantConnection.workfrontHost, {
+            setupOrganization: true
+        });
+        expect(oauth.authorize).toHaveBeenCalledOnce();
+        expect(fetch).toHaveBeenCalledOnce();
+        expect(JSON.parse(fetch.mock.calls[0]![1].body)).toMatchObject({
+            operation: "setupTenant", host: tenantConnection.workfrontHost, code: "one-time-code"
+        });
+        expect(settings.oauthSessionId).toBe(token.sessionId);
+        const key = [...values.keys()].find(key => key.includes(".tenant.v2."))!;
+        expect(values.get(key)).toMatchObject({ sessionId: token.sessionId,
+            tenantId: tenantConnection.tenantId, connectionId: tenantConnection.connectionId });
+        expect(await rememberedTenantHost(storage)).toBe(tenantConnection.workfrontHost);
+    });
     it("clears only the deleted or abandoned account's local capability without touching document metadata or invoking revoked sessions", async () => {
         const { storage, values, fetch } = await setupTenant();
         const before = fetch.mock.calls.length;
@@ -66,11 +83,21 @@ describe("remembered registered-instance sessions", () => {
         values.set("unrelated-browser-preference", "keep");
         await forgetTenantBrowserReference(storage, tenantConnection.workfrontHost);
         expect(values.has(ownKey)).toBe(false);
-        expect([...values.keys()].some(key => key.endsWith(".tenant.lastHost.v1"))).toBe(false);
+        expect(await rememberedTenantHost(storage)).toBeNull();
         expect(values.get(ownKey.replace(tenantConnection.workfrontHost, other))).toEqual({ unrelated: true });
         expect(values.get("unrelated-browser-preference")).toBe("keep");
         expect(fetch).toHaveBeenCalledTimes(before);
         expect(storage.clear).not.toHaveBeenCalled();
+    });
+
+    it("does not rediscover an older saved account after panel-only account deletion without a last-instance pointer", async () => {
+        const { storage, values } = await setupTenant();
+        const ownKey = [...values.keys()].find(key => key.includes(".tenant.v2."))!;
+        const saved = values.get(ownKey);
+        values.delete([...values.keys()].find(key => key.endsWith(".tenant.lastHost.v1"))!);
+        await forgetTenantBrowserReference(storage, "removed.my.workfront.adobe.com");
+        expect(await rememberedTenantHost(storage)).toBeNull();
+        expect(values.get(ownKey)).toEqual(saved);
     });
     it("never reads, refreshes or deletes an old single-tenant account in a multi-tenant deployment", async () => {
         const { storage, fetch } = setup();

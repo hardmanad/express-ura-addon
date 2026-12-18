@@ -1,14 +1,15 @@
 import { z } from "zod";
 import { UPLOAD_POLL_INTERVAL_MS, UPLOAD_POLL_TIMEOUT_MS, type ConnectionSettings } from "../config";
 import {
-    dispatchedUploadSchema, preparedUploadSchema, uploadStatusSchema, type UploadReference
+    dispatchedUploadSchema, inlineUploadSchema, preparedUploadSchema, uploadStatusSchema, type UploadReference
 } from "../contracts/uploads";
 import { IntegrationError, requestResponse } from "./http";
 import { assertTenantBinding, requestProxy } from "./proxy";
 import { VersioningClient } from "./versioning";
-import { tenantSubmissionContextSchema, tenantDeletionEvidenceSchema } from "../contracts/tenancy";
+import { tenantSubmissionContextSchema, tenantDeletionEvidenceSchema, tenantConcurrencyContextSchema } from "../contracts/tenancy";
 import type { ReceiptReference } from "../contracts/receipts";
 import { EXPORT_CONTENT_TYPES } from "./express";
+import { time } from "./timing";
 
 const projectSchema = z.object({ ID: z.string().min(1), name: z.string() });
 export type Project = z.infer<typeof projectSchema>;
@@ -26,6 +27,8 @@ const uncertainRequest = (error: unknown) => error instanceof IntegrationError &
         /^HTTP_5/.test(error.code));
 
 export class WorkfrontClient {
+    private workerAttachment = false;
+    private inlineMaxRequestBytes = 0;
     constructor(private readonly settings: ConnectionSettings) {}
 
     private call<T>(body: object, schema: z.ZodType<T>, workfrontToken = false, signal?: AbortSignal, timeoutMs?: number) {
@@ -33,9 +36,29 @@ export class WorkfrontClient {
             { workfrontToken, signal, timeoutMs });
     }
 
-    async getTenantSubmissionContext() {
-        const { data } = await this.call({ operation: "getTenantSubmissionContext" }, tenantSubmissionContextSchema);
+    async getStatusConcurrency() {
+        const { data } = await this.call({
+            operation: "getTenantContext", includeUploadConcurrency: true
+        }, tenantConcurrencyContextSchema);
         assertTenantBinding(this.settings, data);
+        return data.upload.concurrency;
+    }
+
+    async getTenantSubmissionContext(includeUploadConcurrency = false) {
+        const { data } = await this.call({
+            operation: "getTenantSubmissionContext",
+            ...(includeUploadConcurrency ? {
+                includeUploadConcurrency: true, includeWorkerAttachment: true, includeInlineUpload: true
+            } : {})
+        }, tenantSubmissionContextSchema);
+        assertTenantBinding(this.settings, data);
+        if (includeUploadConcurrency && !data.upload.concurrency) {
+            throw new IntegrationError("The backend did not provide upload concurrency limits. Update the backend before submitting.", "INVALID_RESPONSE");
+        }
+        if (includeUploadConcurrency) {
+            this.workerAttachment = data.upload.workerAttachment === true;
+            this.inlineMaxRequestBytes = data.upload.inlineMaxRequestBytes ?? 0;
+        }
         return data;
     }
 
@@ -115,13 +138,14 @@ export class WorkfrontClient {
                 throw new IntegrationError("The proxy returned a status for a different file.",
                     "INVALID_RESPONSE", true, requestId, reference.jobId);
             }
-            if (status.state === "completed") return status.handle;
+            if (status.state === "completed") return status;
             if (status.state === "failed" || status.state === "outcomeUnknown") {
                 throw new IntegrationError(status.error.message, status.error.code,
                     status.state === "outcomeUnknown" || status.error.reconciliationRequired,
                     requestId, status.jobId);
             }
-            await new Promise(resolve => setTimeout(resolve, Math.max(0, Math.min(UPLOAD_POLL_INTERVAL_MS, deadline - Date.now()))));
+            await time("upload.poll-sleep", () => new Promise(resolve =>
+                setTimeout(resolve, Math.max(0, Math.min(UPLOAD_POLL_INTERVAL_MS, deadline - Date.now())))), reference);
         }
         throw new IntegrationError("Upload polling timed out. Reconcile this job before submitting again.",
             "UPLOAD_STATUS_UNCONFIRMED", true, undefined, reference.jobId);
@@ -142,10 +166,66 @@ export class WorkfrontClient {
         const reference: UploadReference = {
             submissionId: options.submissionId ?? crypto.randomUUID(), transferId: crypto.randomUUID()
         };
+        const workerAttachment = Boolean(this.settings.tenantConnection && this.workerAttachment);
+        if ((workerAttachment || this.inlineMaxRequestBytes) && options.operationId && options.operationId !== reference.submissionId) {
+            throw new IntegrationError("Worker attachment requires matching operation and submission IDs.", "INVALID_UPLOAD_FILE");
+        }
         const publish = () => options.onUpdate?.({ ...reference });
         publish();
+        if (this.settings.tenantConnection && this.inlineMaxRequestBytes &&
+            4 * Math.ceil(file.size / 3) <= this.inlineMaxRequestBytes) {
+            const body = await time("upload.inline-encode", async () => {
+                const bytes = new Uint8Array(await file.arrayBuffer());
+                let binary = "";
+                for (const byte of bytes) binary += String.fromCharCode(byte);
+                return {
+                    operation: "uploadInline", tokenType: this.settings.workfrontTokenType,
+                    submissionId: reference.submissionId, fileName, contentType, sizeBytes: file.size,
+                    attachment: {
+                        projectId, ...(options.target ? {
+                            documentId: options.target.documentId, expectedVersionId: options.target.documentVersionId
+                        } : {})
+                    },
+                    contentBase64: btoa(binary)
+                };
+            }, { ...reference, sizeBytes: file.size });
+            if (new TextEncoder().encode(JSON.stringify(body)).length <= this.inlineMaxRequestBytes) {
+                reference.transferId = reference.submissionId;
+                publish();
+                try {
+                    const { data, requestId } = await this.call(body, inlineUploadSchema, true, undefined, 120_000);
+                    if (data.submissionId !== reference.submissionId ||
+                        (options.target && (data.document.ID !== options.target.documentId ||
+                            data.document.currentVersionID === options.target.documentVersionId))) {
+                        throw new IntegrationError("The inline result did not confirm the expected submission and attachment.",
+                            "INVALID_RESPONSE", true, requestId, data.jobId);
+                    }
+                    reference.uploadId = data.uploadId;
+                    reference.jobId = data.jobId;
+                    publish();
+                    return data.document;
+                } catch (error) {
+                    if (error instanceof IntegrationError && error.status !== undefined &&
+                        z.string().uuid().safeParse(error.jobId).success) {
+                        reference.jobId = error.jobId;
+                        publish();
+                    }
+                    if (uncertainRequest(error) || (error instanceof IntegrationError &&
+                        (error.status === 408 || (error.status !== undefined && error.status >= 500)))) throw new IntegrationError(
+                        "Inline upload or attachment could not be confirmed. Reconcile this submission before uploading again.",
+                        "INLINE_UPLOAD_OUTCOME_UNKNOWN", true,
+                        error instanceof IntegrationError ? error.requestId : undefined,
+                        error instanceof IntegrationError ? error.jobId : undefined
+                    );
+                    throw error;
+                }
+            }
+        }
         const { data: prepared } = await this.call({
-            operation: "prepareUpload", fileName, contentType, sizeBytes: file.size, submissionId: reference.submissionId
+            operation: "prepareUpload", fileName, contentType, sizeBytes: file.size, submissionId: reference.submissionId,
+            ...(workerAttachment ? { attachment: {
+                projectId, ...(options.target ? { documentId: options.target.documentId, expectedVersionId: options.target.documentVersionId } : {})
+            } } : {})
         }, preparedUploadSchema);
         reference.uploadId = prepared.uploadId;
         publish();
@@ -156,9 +236,9 @@ export class WorkfrontClient {
         if (Date.parse(prepared.upload.expiresAt) <= Date.now()) {
             throw new IntegrationError("The staging capability has expired. No Workfront transfer was started.", "UPLOAD_CAPABILITY_EXPIRED");
         }
-        const storage = await requestResponse(prepared.upload.url, {
+        const storage = await time("upload.storage-put", () => requestResponse(prepared.upload.url, {
             method: prepared.upload.method, headers: prepared.upload.headers, body: file
-        }, 8 * 60_000);
+        }, 8 * 60_000), { ...reference, sizeBytes: file.size });
         if (!prepared.upload.successStatuses.some(status => status === storage.status)) {
             throw new IntegrationError(`Storage upload failed (HTTP ${storage.status}). No Workfront transfer was started.`,
                 "STORAGE_UPLOAD_FAILED");
@@ -186,7 +266,18 @@ export class WorkfrontClient {
         }
         reference.jobId = jobId;
         publish();
-        const handle = await this.waitForUpload({ ...reference, uploadId: prepared.uploadId, jobId }, file, fileName);
+        const completed = await time("upload.poll-until-complete",
+            () => this.waitForUpload({ ...reference, uploadId: prepared.uploadId, jobId }, file, fileName), reference);
+        if (workerAttachment) {
+            const document = completed.document;
+            if (!document ||
+                (options.target && (document.ID !== options.target.documentId || document.currentVersionID === options.target.documentVersionId))) {
+                throw new IntegrationError("The worker did not confirm the expected document attachment. Reconcile this submission before retrying.",
+                    "VERSION_OUTCOME_UNKNOWN", true);
+            }
+            return document;
+        }
+        const handle = completed.handle;
         if (this.settings.tenantConnection && !options.operationId) {
             try {
                 const { data } = await this.call({

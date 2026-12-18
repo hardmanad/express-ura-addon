@@ -3,7 +3,8 @@ import type { SubmissionGroup, VersionContext } from "../src/contracts/versionin
 import type { ApprovalTemplate } from "../src/contracts/approvals";
 import { planVersionUpdate, recallGroupApprovals, resumeVersionGroup, submitVersionGroup } from "../src/workflows/versioning";
 import { IntegrationError } from "../src/services/http";
-import { loadSubmissionHistory } from "../src/workflows/submission-history";
+import type { SubmissionItem } from "../src/workflows/submit";
+import { loadDocumentStatuses, loadSubmissionHistory } from "../src/workflows/submission-history";
 import type { ReceiptCollection, ReceiptContext, ReceiptReference } from "../src/contracts/receipts";
 import { clearDeletedDocument, collectDocumentLinks, confirmedDocumentDeletion, readDocumentDeletions,
     type DocumentDeletion } from "../src/workflows/document-links";
@@ -22,8 +23,9 @@ const template: ApprovalTemplate = {
         participants: [{ participantId: "user", participantType: "USER", participantRole: "approver" }]
     }]
 };
-function harness() {
-    const plan = planVersionUpdate(group, ["b", "c"]);
+function harness(pages = ["b", "c"], tenant = false) {
+    const selected = { ...group, pageCount: pages.length };
+    const plan = planVersionUpdate(selected, pages);
     const versions = {
         context: vi.fn(async (documentId: string) => ({
             documentId, documentVersionId: `version-${documentId.at(-1)}`, projectId: "project", name: "Campaign.png", version: "1",
@@ -41,12 +43,16 @@ function harness() {
         }))
     };
     const options = {
-        group: structuredClone(group), plan, files: ["b", "c"].map(pageId => ({
+        group: structuredClone(selected), plan, files: pages.map(pageId => ({
             pageId, name: `Campaign-${pageId}.png`, blob: new Blob([pageId], { type: "image/png" })
         })),
         templates: Object.fromEntries(plan.included.map(item => [item.artifactId, template])),
         versions, workfront, approvals, groups: { remember: vi.fn().mockResolvedValue(undefined) },
-        workfrontHost: "example.my.workfront.adobe.com", onUpdate: vi.fn(), onDocumentAttached: vi.fn().mockResolvedValue(undefined)
+        ...(tenant ? { tenantConnection: {
+            tenantId: "tenant-synthetic-aaaaaaaa", connectionId: "connection-synthetic-aaaaaaaa"
+        } } : {}),
+        workfrontHost: "example.my.workfront.adobe.com", onUpdate: vi.fn<(items: SubmissionItem[]) => void>(),
+        onDocumentAttached: vi.fn().mockResolvedValue(undefined)
     };
     return { options, versions, workfront, approvals };
 }
@@ -205,6 +211,58 @@ function historyHarness() {
     };
     return options;
 }
+
+describe("concurrent document status loading", () => {
+    it.each([1, 3])("caps in-flight lookups at %i and publishes independent outcomes as they arrive", async concurrency => {
+        const documentIds = ["a", "b", "c", "d", "e"];
+        const pending = new Map<string, { resolve: (value: string) => void; reject: (error: Error) => void }>();
+        let active = 0;
+        let peak = 0;
+        const load = vi.fn((id: string) => {
+            active++;
+            peak = Math.max(peak, active);
+            return new Promise<string>((resolve, reject) => {
+                pending.set(id, { resolve, reject });
+            }).finally(() => { active--; });
+        });
+        const onLoaded = vi.fn();
+        const onError = vi.fn();
+        const result = loadDocumentStatuses({ documentIds, concurrency, isCurrent: () => true, load, onLoaded, onError });
+        expect(load.mock.calls.map(([id]) => id)).toEqual(documentIds.slice(0, concurrency));
+        const first = documentIds[concurrency - 1]!;
+        pending.get(first)!.reject(new Error("Access denied"));
+        await vi.waitFor(() => expect(load).toHaveBeenCalledTimes(concurrency + 1));
+        expect(onError).toHaveBeenCalledWith(first, expect.objectContaining({ message: "Access denied" }));
+        for (const id of documentIds.filter(id => id !== first)) {
+            await vi.waitFor(() => expect(pending.has(id)).toBe(true));
+            pending.get(id)!.resolve(`status-${id}`);
+            await vi.waitFor(() => expect(onLoaded).toHaveBeenCalledWith(id, `status-${id}`));
+        }
+        await result;
+        expect(peak).toBe(concurrency);
+        expect(load).toHaveBeenCalledTimes(5);
+        expect(onLoaded).toHaveBeenCalledTimes(4);
+        expect(onError).toHaveBeenCalledTimes(1);
+    });
+
+    it("drains started requests but stops scheduling and publishing after navigation", async () => {
+        let current = true;
+        const pending: { resolve: (value: string) => void; reject: (error: Error) => void }[] = [];
+        const load = vi.fn(() => new Promise<string>((resolve, reject) => pending.push({ resolve, reject })));
+        const onLoaded = vi.fn();
+        const onError = vi.fn();
+        const result = loadDocumentStatuses({ documentIds: ["a", "b", "c", "d"], concurrency: 2,
+            isCurrent: () => current, load, onLoaded, onError });
+        expect(load).toHaveBeenCalledTimes(2);
+        current = false;
+        pending[0]!.resolve("stale");
+        pending[1]!.reject(new Error("stale error"));
+        await result;
+        expect(load).toHaveBeenCalledTimes(2);
+        expect(onLoaded).not.toHaveBeenCalled();
+        expect(onError).not.toHaveBeenCalled();
+    });
+});
 
 describe("confirmed-deletion history reconciliation", () => {
     it.each(["SUBMISSION_GROUP_NOT_FOUND", "TENANT_DOCUMENT_NOT_TRACKED", "WORKFRONT_PERMISSION_DENIED", "HTTP_404"])(
@@ -546,6 +604,304 @@ describe("unified document links and confirmed metadata deletion", () => {
     });
 });
 describe("submission versioning", () => {
+    it("uses two tenant checkpoints and runs approvals together without intermediate attachment saves", async () => {
+        const { options, versions, workfront, approvals } = harness(undefined, true);
+        const create = approvals.createApproval.getMockImplementation()!;
+        let release!: () => void;
+        const firstApproval = new Promise<void>(resolve => { release = resolve; });
+        approvals.createApproval.mockImplementationOnce(async request => { await firstApproval; return create(request); });
+        const submission = submitVersionGroup({ ...options, uploadConcurrency: 3 });
+        try {
+            await vi.waitFor(() => expect(approvals.createApproval).toHaveBeenCalledTimes(2));
+            expect(workfront.uploadDocument).toHaveBeenCalledTimes(2);
+            expect(versions.saveGroup).toHaveBeenCalledTimes(1);
+            expect(versions.saveGroup.mock.lastCall?.[0].attempt?.items.every(item => item.state === "uploading")).toBe(true);
+            expect(versions.saveGroup.mock.calls.some(([value]) => value.attempt?.items.some(item => item.approvalUncertain))).toBe(false);
+        } finally { release(); }
+        const result = await submission;
+        expect(result.attempt?.state).toBe("completed");
+        expect(result.files.map(file => file.pageId)).toEqual(["b", "c"]);
+        expect(result.excluded?.map(file => file.pageId)).toEqual(["a"]);
+        expect(options.groups.remember.mock.calls.map(([value]) => value.attempt?.state)).toEqual(["running", "completed"]);
+        expect(options.groups.remember.mock.lastCall?.[0]).toEqual(result);
+        expect(versions.saveGroup).toHaveBeenCalledTimes(2);
+        expect(approvals.createApproval).toHaveBeenCalledTimes(2);
+        expect(versions.saveGroup.mock.calls.filter(([value]) => value.attempt?.items.some(item => item.state === "submitted")))
+            .toEqual([[expect.objectContaining({ attempt: expect.objectContaining({ state: "completed" }) })]]);
+    });
+    it("saves earlier tenant approvals together with a later failure and does not replay the uncertain approval", async () => {
+        const { options, versions, workfront, approvals } = harness(undefined, true);
+        approvals.createApproval.mockImplementationOnce(approvals.createApproval.getMockImplementation()!)
+            .mockRejectedValueOnce(new IntegrationError("Unknown", "APPROVAL_OUTCOME_UNKNOWN", true));
+        const partial = await submitVersionGroup(options);
+        expect(partial.attempt?.state).toBe("partial");
+        expect(partial.attempt?.items.map(item => item.state)).toEqual(["submitted", "attached"]);
+        expect(partial.attempt?.items[1]?.approvalUncertain).toBe(true);
+        expect(versions.saveGroup).toHaveBeenCalledTimes(4);
+        versions.context.mockImplementation(async documentId => {
+            const file = partial.files.find(file => file.documentId === documentId)!;
+            return { documentId, documentVersionId: file.documentVersionId, projectId: "project",
+                name: file.fileName, version: "2", approvalExists: false, pending: false, canRecall: false, canAddVersion: true };
+        });
+        approvals.getApproval.mockResolvedValue({ approvalExists: false });
+        const exportRemaining = vi.fn();
+        const result = await resumeVersionGroup({
+            ...options, group: partial, exportRemaining, versions: { ...versions,
+                operation: vi.fn(async (operationId: string) => {
+                    const file = partial.files.find(file => file.submissionId === operationId)!;
+                    return { state: "completed" as const, result: {
+                        ID: file.documentId, currentVersionID: file.documentVersionId, name: file.fileName
+                    } };
+                })
+            }
+        });
+        expect(result.attempt?.state).toBe("partial");
+        expect(result.attempt?.items[0]?.state).toBe("submitted");
+        expect(exportRemaining).not.toHaveBeenCalled();
+        expect(workfront.uploadDocument).toHaveBeenCalledTimes(2);
+        expect(approvals.createApproval).toHaveBeenCalledTimes(2);
+        expect(approvals.getApproval).toHaveBeenCalledTimes(1);
+    });
+    it.each([false, true])("recovers the initial tenant checkpoint from operation journals (all approvals confirmed: %s)", async allConfirmed => {
+        const { options, versions, workfront, approvals } = harness(undefined, true);
+        if (!allConfirmed) {
+            approvals.createApproval.mockImplementationOnce(approvals.createApproval.getMockImplementation()!)
+                .mockRejectedValueOnce(new IntegrationError("Request did not reach the backend", "APPROVAL_OUTCOME_UNKNOWN", true));
+        }
+        const persist = versions.saveGroup.getMockImplementation()!;
+        let checkpoint: SubmissionGroup | undefined;
+        let unavailable = true;
+        versions.saveGroup.mockImplementation(async value => {
+            if (unavailable && ["completed", "partial"].includes(value.attempt?.state ?? "")) {
+                throw new IntegrationError("Checkpoint unavailable", "STORAGE_UNAVAILABLE", true);
+            }
+            checkpoint = await persist(value);
+            return structuredClone(checkpoint);
+        });
+        const partial = await submitVersionGroup({ ...options, uploadConcurrency: 3 });
+        expect(checkpoint?.attempt?.items.every(item => item.state === "uploading" && !item.approvalUncertain)).toBe(true);
+        expect(options.onUpdate.mock.lastCall?.[0].some(item => item.receiptWarning?.includes("Saved progress"))).toBe(true);
+        const saved = checkpoint!;
+        unavailable = false;
+        versions.context.mockImplementation(async documentId => {
+            const file = partial.files.find(file => file.documentId === documentId)!;
+            return { documentId, documentVersionId: file.documentVersionId, projectId: "project",
+                name: file.fileName, version: "2", approvalExists: true, pending: true, canRecall: true, canAddVersion: false };
+        });
+        const firstVersion = partial.files.find(file => file.submissionId === saved.attempt!.items[0]!.submissionId)!.documentVersionId;
+        approvals.getApproval.mockImplementation(async documentVersionId => ({
+            approvalExists: allConfirmed || documentVersionId === firstVersion, templateId: "template"
+        }));
+        const exportRemaining = vi.fn();
+        const result = await resumeVersionGroup({
+            ...options, group: saved, exportRemaining, versions: { ...versions,
+                operation: vi.fn(async (operationId: string) => {
+                    const file = partial.files.find(file => file.submissionId === operationId)!;
+                    return { state: "completed" as const, result: {
+                        ID: file.documentId, currentVersionID: file.documentVersionId, name: file.fileName
+                    } };
+                })
+            }
+        });
+        expect(result.attempt?.state).toBe("completed");
+        expect(exportRemaining).not.toHaveBeenCalled();
+        expect(workfront.uploadDocument).toHaveBeenCalledTimes(2);
+        expect(approvals.createApproval).toHaveBeenCalledTimes(allConfirmed ? 2 : 3);
+        expect(approvals.createApproval.mock.calls.filter(([request]) => request.documentVersionId === firstVersion)).toHaveLength(1);
+        expect(approvals.getApproval).toHaveBeenCalledTimes(2);
+    });
+    it.each([1, 2, 3])("bounds file pipelines at %i while serializing checkpoints and receipts", async uploadConcurrency => {
+        const { options, workfront, versions, approvals } = harness(["b", "c", "d", "e"], true);
+        type Document = Awaited<ReturnType<typeof workfront.uploadDocument>>;
+        const uploads: { name: string; resolve: (document: Document) => void }[] = [];
+        let running = 0;
+        let peak = 0;
+        workfront.uploadDocument.mockImplementation(async (_project, _blob, name) => {
+            peak = Math.max(peak, ++running);
+            const document = await new Promise<Document>(resolve => uploads.push({ name, resolve }));
+            running--;
+            return document;
+        });
+        const persist = versions.saveGroup.getMockImplementation()!;
+        let revision = options.group.revision;
+        let saving = false;
+        versions.saveGroup.mockImplementation(async value => {
+            expect(saving).toBe(false);
+            expect(value.revision).toBe(revision);
+            saving = true;
+            await Promise.resolve();
+            const saved = await persist(value);
+            revision = saved.revision;
+            saving = false;
+            return saved;
+        });
+        let receipts = 0;
+        let peakReceipts = 0;
+        options.onDocumentAttached.mockImplementation(async () => {
+            peakReceipts = Math.max(peakReceipts, ++receipts);
+            await Promise.resolve();
+            receipts--;
+        });
+        const submission = submitVersionGroup({ ...options, uploadConcurrency });
+        await vi.waitFor(() => expect(uploads).toHaveLength(uploadConcurrency));
+        expect(approvals.createApproval).not.toHaveBeenCalled();
+        for (let index = 0; index < 4; index++) {
+            const upload = uploads[index]!;
+            upload.resolve({ ID: `document-${index}`, currentVersionID: `version-${index}`, name: upload.name });
+            await vi.waitFor(() => expect(uploads).toHaveLength(Math.min(4, uploadConcurrency + index + 1)));
+        }
+        const result = await submission;
+        expect(peak).toBe(uploadConcurrency);
+        expect(peakReceipts).toBe(1);
+        expect(result.attempt?.state).toBe("completed");
+        expect(result.files.map(file => file.documentId)).toEqual(["document-0", "document-1", "document-2", "document-3"]);
+        expect(result.files.map(file => file.pageId)).toEqual(["b", "c", "d", "e"]);
+        expect(approvals.createApproval).toHaveBeenCalledTimes(4);
+        expect(versions.saveGroup.mock.calls.filter(([value]) => value.attempt?.state === "completed")).toHaveLength(1);
+    });
+    it("starts a confirmed document's approval while another upload is still pending", async () => {
+        const { options, workfront, approvals, versions } = harness(undefined, true);
+        const second = Promise.withResolvers<Awaited<ReturnType<typeof workfront.uploadDocument>>>();
+        const upload = workfront.uploadDocument.getMockImplementation()!;
+        workfront.uploadDocument.mockImplementationOnce(upload).mockImplementationOnce(() => second.promise);
+        const submission = submitVersionGroup({ ...options, uploadConcurrency: 3 });
+        try {
+            await vi.waitFor(() => expect(approvals.createApproval).toHaveBeenCalledTimes(1));
+            expect(versions.saveGroup).toHaveBeenCalledTimes(1);
+            expect(options.onDocumentAttached).toHaveBeenCalledTimes(1);
+        } finally {
+            second.resolve({ ID: "new-document", currentVersionID: "second-version", name: "Campaign-c.png" });
+        }
+        expect((await submission).attempt?.state).toBe("completed");
+    });
+    it("bounds approvals at two, stops new approvals after failure, and drains confirmed results", async () => {
+        const { options, workfront, approvals } = harness(["b", "c", "d"], true);
+        workfront.uploadDocument.mockImplementation(async (_project, _blob, name) => ({
+            ID: `document-${name}`, currentVersionID: `version-${name}`, name
+        }));
+        const first = Promise.withResolvers<Awaited<ReturnType<typeof approvals.createApproval>>>();
+        const second = Promise.withResolvers<Awaited<ReturnType<typeof approvals.createApproval>>>();
+        approvals.createApproval.mockImplementationOnce(() => first.promise).mockImplementationOnce(() => second.promise);
+        const submission = submitVersionGroup({ ...options, uploadConcurrency: 3 });
+        await vi.waitFor(() => {
+            expect(approvals.createApproval).toHaveBeenCalledTimes(2);
+            expect(options.onDocumentAttached).toHaveBeenCalledTimes(3);
+        });
+        first.reject(new IntegrationError("Unknown approval", "APPROVAL_OUTCOME_UNKNOWN", true));
+        await vi.waitFor(() => expect(options.onUpdate.mock.lastCall?.[0][0]?.phase).toBe("unknown"));
+        second.resolve({ ...approvals.createApproval.mock.calls[1]![0], approvalGuid: "approval", status: "in review" });
+        const partial = await submission;
+        expect(partial.attempt?.state).toBe("partial");
+        expect(partial.attempt?.items.map(item => item.state)).toEqual(["attached", "submitted", "attached"]);
+        expect(partial.attempt?.items[0]?.approvalUncertain).toBe(true);
+        expect(partial.files.filter(file => options.plan.included.some(entry => entry.artifactId === file.artifactId))).toHaveLength(3);
+        expect(workfront.uploadDocument).toHaveBeenCalledTimes(3);
+        expect(approvals.createApproval).toHaveBeenCalledTimes(2);
+    });
+    it("drains active tenant uploads after a failure without starting approvals or later files", async () => {
+        const { options, workfront, approvals } = harness(["b", "c", "d", "e"], true);
+        type Document = Awaited<ReturnType<typeof workfront.uploadDocument>>;
+        const uploads: { resolve: (document: Document) => void; reject: (error: Error) => void }[] = [];
+        workfront.uploadDocument.mockImplementation(() => new Promise<Document>((resolve, reject) => uploads.push({ resolve, reject })));
+        const submission = submitVersionGroup({ ...options, uploadConcurrency: 3 });
+        await vi.waitFor(() => expect(uploads).toHaveLength(3));
+        uploads[1]!.reject(new IntegrationError("Unknown upload", "UPLOAD_OUTCOME_UNKNOWN", true));
+        await vi.waitFor(() => expect(options.onUpdate.mock.lastCall?.[0][1]?.phase).toBe("unknown"));
+        uploads[2]!.resolve({ ID: "document-d", currentVersionID: "version-d", name: "Campaign-d.png" });
+        uploads[0]!.resolve({ ID: "document-b", currentVersionID: "version-b", name: "Campaign-b.png" });
+        const partial = await submission;
+        expect(partial.attempt?.items.map(item => item.state)).toEqual(["attached", "unknown", "attached", "pending"]);
+        expect(partial.attempt?.state).toBe("partial");
+        expect(options.onDocumentAttached).toHaveBeenCalledTimes(2);
+        expect(approvals.createApproval).not.toHaveBeenCalled();
+        expect(workfront.uploadDocument).toHaveBeenCalledTimes(3);
+    });
+    it.each([false, true])("drains out-of-order results without replaying uploads (uncertain failure: %s)", async uncertain => {
+        const { options, workfront, versions, approvals } = harness(["b", "c", "d", "e", "f"]);
+        type Document = Awaited<ReturnType<typeof workfront.uploadDocument>>;
+        const uploads: { name: string; resolve: (document: Document) => void; reject: (error: Error) => void }[] = [];
+        const upload = workfront.uploadDocument.getMockImplementation()!;
+        workfront.uploadDocument.mockImplementation(async (_project, _blob, name) =>
+            new Promise<Document>((resolve, reject) => uploads.push({ name, resolve, reject })));
+        const submission = submitVersionGroup({ ...options, uploadConcurrency: 3 });
+        await vi.waitFor(() => expect(uploads).toHaveLength(3));
+        uploads[1]!.reject(new IntegrationError("Upload failed", uncertain ? "UPLOAD_OUTCOME_UNKNOWN" : "UPLOAD_FAILED", uncertain));
+        await vi.waitFor(() => expect(versions.saveGroup.mock.lastCall?.[0].attempt?.state).toBe("partial"));
+        uploads[2]!.resolve({ ID: "document-d", currentVersionID: "confirmed-d", name: uploads[2]!.name });
+        await vi.waitFor(() => expect(versions.saveGroup.mock.lastCall?.[0].attempt?.items[2]?.state).toBe("attached"));
+        uploads[0]!.resolve({ ID: "document-b", currentVersionID: "confirmed-b", name: uploads[0]!.name });
+        const partial = await submission;
+        expect(uploads).toHaveLength(3);
+        expect(partial.attempt?.state).toBe("partial");
+        expect(partial.attempt?.items.map(item => item.state)).toEqual(["attached", uncertain ? "unknown" : "failed", "attached", "pending", "pending"]);
+        expect(options.onDocumentAttached).toHaveBeenCalledTimes(2);
+        expect(approvals.createApproval).not.toHaveBeenCalled();
+        workfront.uploadDocument.mockImplementation(upload);
+        approvals.getApproval.mockResolvedValue({ approvalExists: false });
+        versions.context.mockImplementation(async documentId => ({
+            documentId, documentVersionId: partial.files.find(file => file.documentId === documentId)!.documentVersionId,
+            projectId: "project", name: "Campaign.png", version: "2",
+            approvalExists: false, pending: false, canRecall: false, canAddVersion: true
+        }));
+        const resume = {
+            ...options, uploadConcurrency: 3, group: partial, versions: { ...versions,
+                operation: vi.fn(async (operationId: string) => {
+                    const file = partial.files.find(file => file.submissionId === operationId);
+                    if (!file) {
+                        if (uncertain) return { state: "writing" as const };
+                        throw new IntegrationError("Missing", "VERSION_OPERATION_NOT_FOUND");
+                    }
+                    return { state: "completed" as const, result: {
+                        ID: file.documentId, currentVersionID: file.documentVersionId, name: file.fileName
+                    } };
+                })
+            },
+            exportRemaining: vi.fn(async (entries: { pageId?: string }[]) => options.files.filter(file => entries.some(entry => entry.pageId === file.pageId)))
+        };
+        if (uncertain) {
+            await expect(resumeVersionGroup(resume)).rejects.toThrow("still uncertain");
+            expect(resume.exportRemaining).not.toHaveBeenCalled();
+            expect(workfront.uploadDocument).toHaveBeenCalledTimes(3);
+            expect(approvals.createApproval).not.toHaveBeenCalled();
+            return;
+        }
+        const result = await resumeVersionGroup(resume);
+        expect(result.attempt?.state).toBe("completed");
+        expect(workfront.uploadDocument.mock.calls.slice(3).map(([, , name]) => name)).toEqual(["Campaign-c.png", "Campaign-e.png", "Campaign-f.png"]);
+        expect(approvals.createApproval).toHaveBeenCalledTimes(5);
+        expect(result.files.find(file => file.pageId === "b")?.documentVersionId).toBe("confirmed-b");
+        expect(result.files.find(file => file.pageId === "d")?.documentVersionId).toBe("confirmed-d");
+    });
+    it("drains started uploads when the next pre-upload checkpoint fails without marking later files started", async () => {
+        const { options, workfront, versions, approvals } = harness(["b", "c", "d"]);
+        const persist = versions.saveGroup.getMockImplementation()!;
+        let interrupted = false;
+        versions.saveGroup.mockImplementation(async value => {
+            if (!interrupted && value.attempt?.items[1]?.state === "uploading") {
+                interrupted = true;
+                throw new IntegrationError("Checkpoint unavailable", "STORAGE_UNAVAILABLE");
+            }
+            return persist(value);
+        });
+        type Document = Awaited<ReturnType<typeof workfront.uploadDocument>>;
+        let resolve!: (document: Document) => void;
+        workfront.uploadDocument.mockImplementation(async () => new Promise<Document>(done => { resolve = done; }));
+        const submission = submitVersionGroup({ ...options, uploadConcurrency: 3 });
+        await vi.waitFor(() => expect(versions.saveGroup.mock.lastCall?.[0].attempt?.state).toBe("partial"));
+        expect(workfront.uploadDocument).toHaveBeenCalledTimes(1);
+        resolve({ ID: "document-b", currentVersionID: "confirmed-b", name: "Campaign-b.png" });
+        const result = await submission;
+        expect(result.attempt?.state).toBe("partial");
+        expect(result.attempt?.items.map(item => item.state)).toEqual(["attached", "failed", "pending"]);
+        expect(result.files.find(file => file.pageId === "b")?.documentVersionId).toBe("confirmed-b");
+        expect(approvals.createApproval).not.toHaveBeenCalled();
+    });
+    it.each([0, 1.5, 51])("rejects invalid concurrency %s before checkpoints or uploads", async uploadConcurrency => {
+        const { options, versions, workfront } = harness();
+        await expect(submitVersionGroup({ ...options, uploadConcurrency })).rejects.toThrow("Upload concurrency");
+        expect(versions.saveGroup).not.toHaveBeenCalled();
+        expect(workfront.uploadDocument).not.toHaveBeenCalled();
+    });
     it("matches source page identities through reordering and distinguishes added and excluded pages", () => {
         const reordered = planVersionUpdate(group, ["b", "a"]);
         expect(reordered.included.map(item => item.previous?.documentId)).toEqual(["document-b", "document-a"]);
@@ -576,6 +932,9 @@ describe("submission versioning", () => {
             value.attempt?.items.every(item => item.state === "attached"));
         expect(allAttached).toBeGreaterThan(0);
         expect(versions.saveGroup.mock.invocationCallOrder[allAttached]).toBeLessThan(firstApproval);
+        expect(versions.saveGroup).toHaveBeenCalledTimes(9);
+        expect(versions.saveGroup.mock.calls.filter(([value]) =>
+            value.attempt?.items.every(item => item.state === "submitted")).map(([value]) => value.attempt?.state)).toEqual(["completed"]);
     });
     it("blocks the complete batch before writes when any retained document is pending", async () => {
         const { options, versions, workfront } = harness();
@@ -658,6 +1017,45 @@ describe("submission versioning", () => {
         })).rejects.toThrow("Not found");
         expect(exportRemaining).not.toHaveBeenCalled();
         expect(workfront.uploadDocument).not.toHaveBeenCalled();
+    });
+    it.each([false, true])("reconciles a lost completion checkpoint without repeating uploads or approvals (tenant: %s)", async tenant => {
+        const { options, versions, workfront, approvals } = harness(undefined, tenant);
+        const persist = versions.saveGroup.getMockImplementation()!;
+        let interrupted = false;
+        versions.saveGroup.mockImplementation(async value => {
+            if (value.attempt?.state === "completed" && !interrupted) {
+                interrupted = true;
+                throw new IntegrationError("Completion could not be confirmed", "STORAGE_UNAVAILABLE", true);
+            }
+            return persist(value);
+        });
+        const partial = await submitVersionGroup(options);
+        expect(partial.attempt?.state).toBe("partial");
+        expect(partial.attempt?.items.at(-1)?.approvalUncertain).toBe(true);
+        versions.context.mockImplementation(async documentId => {
+            const file = partial.files.find(file => file.documentId === documentId)!;
+            return {
+                documentId, documentVersionId: file.documentVersionId, projectId: "project", name: file.fileName, version: "2",
+                approvalExists: true, pending: true, canRecall: true, canAddVersion: false
+            };
+        });
+        approvals.getApproval.mockResolvedValue({ approvalExists: true, templateId: "template" });
+        const exportRemaining = vi.fn();
+        const result = await resumeVersionGroup({
+            ...options, group: partial, exportRemaining, versions: { ...versions,
+                operation: vi.fn(async (operationId: string) => {
+                    const file = partial.files.find(file => file.submissionId === operationId)!;
+                    return { state: "completed" as const, result: {
+                        ID: file.documentId, currentVersionID: file.documentVersionId, name: file.fileName
+                    } };
+                })
+            }
+        });
+        expect(result.attempt?.state).toBe("completed");
+        expect(result.excluded?.map(file => file.documentId)).toEqual(["document-a"]);
+        expect(exportRemaining).not.toHaveBeenCalled();
+        expect(workfront.uploadDocument).toHaveBeenCalledTimes(2);
+        expect(approvals.createApproval).toHaveBeenCalledTimes(2);
     });
     it("resumes remaining approvals after confirming an uncertain success without exporting or uploading again", async () => {
         const { options, versions, workfront, approvals } = harness();
