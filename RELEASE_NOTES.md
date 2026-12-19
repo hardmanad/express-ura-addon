@@ -1,5 +1,10 @@
 # Workfront Approvals - Release notes
 
+## 1.0.0 - Production release
+
+- Build against the Production App Builder backend and its OAuth credentials.
+- Retain organization setup, background account cleanup, and document reconnection from 0.3.2.
+
 ## 0.3.2 - Organization lifecycle and document reconnection
 
 - Simplify organization setup to one administrator connection action, with clear guidance for non-admins.
