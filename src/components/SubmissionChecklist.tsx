@@ -32,7 +32,7 @@ function needsFrame(item: SubmissionItem) {
         (item.frameWaitRequired || item.phase === "waiting" || item.failedPhase === "waiting");
 }
 
-function stepState(index: number, item: SubmissionItem | undefined, preparation: PreparationPhase, preparationError?: string): StepState {
+function stepState(index: number, item: SubmissionItem | undefined, preparation: PreparationPhase, busy: boolean, preparationError?: string): StepState {
     const failed = Boolean(preparationError) || item?.phase === "failed" || item?.phase === "unknown";
     let current = preparation === "validating" ? 0 : preparation === "exporting" ? 1 : 2;
     if (preparation === "ready" && item) {
@@ -43,11 +43,11 @@ function stepState(index: number, item: SubmissionItem | undefined, preparation:
     }
     return index < current ? "complete" : index > current ? "pending" :
         failed ? item?.phase === "unknown" ? "unknown" : "failed" :
-            preparation === "ready" && (!item || item.phase === "pending" || item.phase === "attached") ? "pending" : "active";
+            preparation === "ready" && (((!item || item.phase === "pending") && !busy) || item?.phase === "attached") ? "pending" : "active";
 }
 
-export default function SubmissionChecklist({ item, items, preparation = "ready", preparationError, workfrontHost }: {
-    item?: SubmissionItem; items?: SubmissionItem[]; preparation?: PreparationPhase; preparationError?: string; workfrontHost: string;
+export default function SubmissionChecklist({ item, items, busy, preparation = "ready", preparationError, workfrontHost }: {
+    item?: SubmissionItem; items?: SubmissionItem[]; busy: boolean; preparation?: PreparationPhase; preparationError?: string; workfrontHost: string;
 }) {
     const members = items?.length ? items : item ? [item] : [];
     const grouped = members.length > 1;
@@ -55,8 +55,8 @@ export default function SubmissionChecklist({ item, items, preparation = "ready"
         {steps.map((step, index) => {
             if (step.id === "frame" && !members.some(needsFrame)) return null;
             const relevant = step.id === "frame" ? members.filter(needsFrame) : members;
-            const states = relevant.length ? relevant.map(member => stepState(index, member, preparation, preparationError)) :
-                [stepState(index, undefined, preparation, preparationError)];
+            const states = relevant.length ? relevant.map(member => stepState(index, member, preparation, busy, preparationError)) :
+                [stepState(index, undefined, preparation, busy, preparationError)];
             const state: StepState = states.includes("active") ? "active" : states.includes("unknown") ? "unknown" :
                 states.includes("failed") ? "failed" : states.every(value => value === "complete") ? "complete" : "pending";
             return <li key={step.id} className={`checklist-step ${state}`} data-step={step.id} data-state={state}
@@ -68,7 +68,7 @@ export default function SubmissionChecklist({ item, items, preparation = "ready"
                     {(state === "failed" || state === "unknown") && <span className="checklist-state">{stateLabels[state]}</span>}
                     {step.id === "upload" && grouped && <ul className="submission-file-list" aria-label="Submission files">
                         {members.map(member => {
-                            const uploadState = stepState(2, member, preparation, preparationError);
+                            const uploadState = stepState(2, member, preparation, busy, preparationError);
                             return <li className={`submission-file-row ${uploadState}`} key={member.submissionId}>
                                 <span className="file-check"><StepIcon state={uploadState === "active" ? "pending" : uploadState} label={member.fileName} /></span>
                                 <div>

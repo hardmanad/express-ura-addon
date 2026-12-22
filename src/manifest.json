@@ -1,7 +1,7 @@
 {
     "testId": "b15bfefd-416b-4cb8-a2be-fe0e647ae74d",
     "name": "Workfront Approvals",
-    "version": "1.0.0",
+    "version": "1.0.2",
     "manifestVersion": 2,
     "requirements": {
         "apps": [

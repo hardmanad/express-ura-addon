@@ -304,7 +304,8 @@ Whole-document PNG/JPG exports can create multiple files. Each gets its own
 document and approval, displayed together as one submission. Tenant uploads and
 approvals can overlap; a partial result is not reported as group success.
 The checklist distinguishes validation, Express export (including video rendering),
-upload, and approval creation. Frame.io synchronization is awaited only when
+upload, and approval creation. Post-export submission preparation is included in
+the active **Upload to Workfront** step. Frame.io synchronization is awaited only when
 Workfront explicitly requires it.
 
 **If something fails, do not immediately submit again.** Attachments and approvals
@@ -389,6 +390,7 @@ releases the old connection.
 | Wrong connection screen or backend rejects the mode | Match frontend `EXPRESS_ADDON_SERVICE_MODE` to backend `SERVICE_MODE`, redeploy/restart as appropriate, then refresh Express. |
 | OAuth popup blocked | Allow popups for Adobe Express, then start sign-in again from the panel. Manually opening the blocked popup does not resume the failed attempt. |
 | Popup says successful, but connection fails | OAuth completion is not Workfront authorization. Check client IDs, exact redirects, backend mode, organization/customer access, and the displayed error/request ID. |
+| `WORKFRONT_HOST_NOT_FOUND` during connection | Check the customer subdomain spelling. The requested Workfront hostname did not resolve. Start a fresh sign-in after correcting it; changing between `express.adobe.com` and `new.express.adobe.com` does not require re-registering the customer. |
 | CORS failure during sign-in or upload | Check the actual iframe origin against deployed action CORS and storage CORS, not just local environment files. |
 | No matching projects or templates | Search only returns accessible ESM projects. Check the user's project permissions and document approval template access. |
 | Administrator configuration warning | Have a Workfront System Administrator sign in and follow the recovery controls. Ordinary users cannot repair subscriptions. |
@@ -445,6 +447,13 @@ IDs may be available. Nested and concurrent spans overlap: do not sum them as
 wall time. Logs allowlist identifiers/counts/timings, not filenames, content,
 credentials, signed URLs, or error messages. Browser logs are not automatically
 forwarded to New Relic by Runtime log forwarding.
+
+Connection failures are backend events, not browser-only timing records. The
+updated backend emits credential-safe `request.failed` records at error level
+with the same request ID shown in the panel, including nested session identity
+checks. Deploy the backend's updated OAuth actions and nonzero Runtime log
+limits; verify New Relic forwarding and ingestion filters for that namespace.
+Earlier OAuth actions used `logs: 0`, so those application logs are unavailable.
 
 Upload concurrency and optional worker attachment/inline upload paths are
 advertised by the backend, not guessed by the browser. Tune backend

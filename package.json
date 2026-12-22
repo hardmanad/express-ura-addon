@@ -1,6 +1,6 @@
 {
     "name": "express-ura",
-    "version": "1.0.0",
+    "version": "1.0.2",
     "private": true,
     "description": "Submit Adobe Express exports to Workfront Unified Review and Approval.",
     "engines": {

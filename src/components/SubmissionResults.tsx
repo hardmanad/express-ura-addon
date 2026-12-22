@@ -45,23 +45,21 @@ export default function SubmissionResults({
                     "Keep this panel open while your content is submitted."}</p>
             <span className="hint">Project: {projectName}</span>
         </div>
-        {busy && preparation === "ready" && !items.some(item =>
-            item.phase === "uploading" || item.phase === "waiting" || item.phase === "requesting") &&
-            <LoadingIndicator label={complete ? "Saving submission details..." : "Preparing submission..."} />}
+        {busy && complete && <LoadingIndicator label="Saving submission details..." />}
         {items.length > 0 && preparationError && <p role="alert" className="error">{preparationError}</p>}
         {!items.length && <div className="result-card" aria-live="polite">
-            <SubmissionChecklist preparation={preparation} preparationError={preparationError} workfrontHost={workfrontHost} />
+            <SubmissionChecklist busy={busy} preparation={preparation} preparationError={preparationError} workfrontHost={workfrontHost} />
             {preparationError && <p role="alert" className="error">{preparationError}</p>}
         </div>}
         <ul className="results" aria-live="polite">
             {batches.map(members => <li className="result-card" key={members[0]!.submissionId}>
                 {members.length > 1 ? <>
                     <strong>{members.length} files in this submission</strong>
-                    <SubmissionChecklist items={members} workfrontHost={workfrontHost} />
+                    <SubmissionChecklist busy={busy} items={members} workfrontHost={workfrontHost} />
                 </> : <>
                     <span className={`status-label ${members[0]!.phase}`}>{phaseLabels[members[0]!.phase]}</span>
                     <strong className="file-name">{members[0]!.fileName}</strong>
-                    <SubmissionChecklist item={members[0]} workfrontHost={workfrontHost} />
+                    <SubmissionChecklist busy={busy} item={members[0]} workfrontHost={workfrontHost} />
                 </>}
                 {members.filter(item => item.message || item.receiptWarning || item.phase === "failed" || item.phase === "unknown").map(item =>
                 <div key={item.submissionId} className="file-diagnostics">

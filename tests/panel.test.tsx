@@ -1342,7 +1342,9 @@ describe("version update preparation", () => {
                 await vi.waitFor(() => expect(saveGroup).toHaveBeenCalledOnce());
                 const saving = renderPanel();
                 expect(saving).toContain('data-step="export" data-state="complete"');
-                expect(saving).toContain('data-step="upload" data-state="pending"');
+                expect(saving).toContain('data-step="upload" data-state="active"');
+                expect(saving).not.toContain("Preparing submission...");
+                expect(saving.match(/<sp-progress-circle/g)).toHaveLength(1);
                 expect(upload).not.toHaveBeenCalled();
                 finishCheckpoint();
                 await vi.waitFor(() => expect(upload).toHaveBeenCalledOnce());
@@ -1398,11 +1400,26 @@ describe("submission results", () => {
         }
     });
 
-    it("shows loading feedback while waiting to begin uploads or finish saving submission details", () => {
+    it("includes post-export preparation in the active upload step before files are available or uploads begin", () => {
         const props = { workfrontHost: "example.my.workfront.adobe.com", projectName: "Project", onNewSubmission: () => {} };
-        const preparing = renderToStaticMarkup(<SubmissionResults {...props} items={[]} busy />);
-        expect(preparing).toContain("Preparing submission...");
-        expect(preparing.match(/<sp-progress-circle/g)).toHaveLength(1);
+        for (const items of [[], [{ ...item, phase: "pending" as const, document: undefined, approval: undefined }],
+            [1, 2].map(index => ({ ...item, submissionId: `pending-${index}`, phase: "pending" as const,
+                document: undefined, approval: undefined }))]) {
+            const preparing = renderToStaticMarkup(<SubmissionResults {...props} items={items} busy />);
+            expect(preparing).not.toContain("Preparing submission...");
+            expect(preparing).toContain('data-step="export" data-state="complete"');
+            expect(preparing).toContain('data-step="upload" data-state="active"');
+            expect(preparing).toContain('data-step="approval" data-state="pending"');
+            expect(preparing).toContain('label="Upload to Workfront in progress"');
+            expect(preparing.match(/<sp-progress-circle/g)).toHaveLength(1);
+            const idle = renderToStaticMarkup(<SubmissionResults {...props} items={items} busy={false} />);
+            expect(idle).toContain('data-step="upload" data-state="pending"');
+            expect(idle).not.toContain("sp-progress-circle");
+        }
+    });
+
+    it("keeps separate loading feedback for saving completed submission details", () => {
+        const props = { workfrontHost: "example.my.workfront.adobe.com", projectName: "Project", onNewSubmission: () => {} };
         const saving = renderToStaticMarkup(<SubmissionResults {...props} items={[item]} busy />);
         expect(saving).toContain("Saving submission details...");
         expect(saving.match(/<sp-progress-circle/g)).toHaveLength(1);

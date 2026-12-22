@@ -1,5 +1,25 @@
 # Workfront Approvals - Release notes
 
+## 1.0.2 - Private link version
+
+- Repackage the 1.0.1 release with manifest version 1.0.2 for a new Private link version in Adobe Express Add-on Manager.
+- No application code or deployment configuration changes; all other bundled files are byte-for-byte identical to 1.0.1.
+
+Packaged on December 21, 2026, as
+[workfront-approvals-1.0.2-multi-tenant-20261221T233427Z.zip](builds/workfront-approvals-1.0.2-multi-tenant-20261221T233427Z.zip).
+
+## 1.0.1 - Upload checklist display
+
+- Keep post-export preparation within the active **Upload to Workfront** checklist step instead of showing a separate "Preparing submission..." indicator.
+- Keep that upload step active for both single-file and multi-file submissions while preparation is in progress.
+- Preserve separate feedback while saving completed submission details.
+
+Packaged on December 21, 2026, as
+[workfront-approvals-1.0.1-multi-tenant-20261221T191701Z.zip](builds/workfront-approvals-1.0.1-multi-tenant-20261221T191701Z.zip).
+This multi-tenant build targets the Production backend with developer tools and
+source maps disabled. The ZIP contains only the Express add-on; backend fixes
+must be deployed separately.
+
 ## 1.0.0 - Production release
 
 - Build against the Production App Builder backend and its OAuth credentials.
