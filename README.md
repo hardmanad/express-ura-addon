@@ -24,6 +24,19 @@ Follow these steps in order:
 3. [Install and configure this frontend](#3-install-and-configure-the-frontend).
 4. [Run locally and load the add-on in Express](#4-run-locally-in-adobe-express).
 5. [Connect Workfront and make a test submission](#5-connect-and-submit).
+6. [Package and install the add-on in Express](#6-package-and-install-in-express).
+
+| Work | Repository and instructions |
+| --- | --- |
+| Create the App Builder project, credentials and workspace; provision Database; deploy Runtime and publisher administration | [Backend README](https://github.com/hardmanad/ab_expressuraproxy#readme) |
+| Configure, build and locally test the Express panel and Document Sandbox | This README, steps 3-5 |
+| Upload the add-on ZIP and create an Express private installation link | This README, step 6 |
+
+Keep the two checkouts separate. Run backend commands in the backend checkout
+and frontend commands here; they use different Node versions. **Do not run
+`aio app init` or `aio app deploy` in this repository.** The App Builder static
+site is publisher administration, not the Express add-on. Express hosts the
+add-on after its ZIP is uploaded through Manage add-ons.
 
 Already have a publisher-provided private installation link? You do not need
 Node.js or a local backend deployment. Install that link, open an Express
@@ -65,37 +78,29 @@ falls back to the other authentication flow.
 
 If a publisher already operates the backend, ask for its public frontend
 configuration and confirm that it allows your development origin. Otherwise,
-follow the [backend README](https://github.com/hardmanad/ab_expressuraproxy)
-to configure and deploy it before continuing. Backend Runtime actions use
-Node.js 22; this frontend uses Node.js 24.
+follow the [backend README](https://github.com/hardmanad/ab_expressuraproxy#readme)
+in its own checkout to create a new App Builder project and workspace, import
+that workspace's credentials, configure the service, provision Database, deploy
+and verify the schema. Complete its steps 1-7, plus step 8 for optional
+multi-tenant publisher administration, before returning here. Publisher
+administration is not supported in `singleTenant` mode. Start in Stage, not
+Production.
 
-### OAuth registration
+Defer first-customer/administrator initialization until this frontend is running:
+the backend's step 9 uses the connection screens described in our step 5.
+Backend Runtime actions and local tooling use Node.js 22; switch back to this
+repository's Node.js 24 before running frontend commands.
 
-Use **User Authentication** with the **Adobe Workfront** API in Adobe Developer
-Console, not Server-to-Server authentication or a legacy Workfront-native OAuth
-app. The integration uses two credentials:
+### Public OAuth handoff
+
+The backend README owns Developer Console setup, including the **Adobe
+Workfront User Authentication** API, callback URIs and credentials. Obtain these
+two public client IDs from that completed setup:
 
 | Credential | Purpose |
 | --- | --- |
 | OAuth Single Page App (SPA) | Panel-only sign-in and fresh administrator authorization |
 | OAuth Web App | Remembered sign-in, with refresh tokens encrypted on the backend |
-
-Register both Express SDK redirect URIs on both credentials:
-
-```text
-https://express.adobe.com/static/oauth-redirect.html
-https://new.express.adobe.com/static/oauth-redirect.html
-```
-
-For the Console's default URL and comma-separated pattern fields, use:
-
-```text
-Default redirect URI:
-https://express.adobe.com/static/oauth-redirect.html
-
-Redirect URI pattern (one line, no spaces):
-https://express\.adobe\.com/static/oauth-redirect\.html,https://new\.express\.adobe\.com/static/oauth-redirect\.html
-```
 
 The SPA flow requests `openid profile additional_info.projectedProductContext
 additional_info.roles`; remembered Web App sign-in also requests `offline_access`.
@@ -119,14 +124,16 @@ Before starting the panel, confirm:
   services are deployed. Both profiles use connection-scoped Database tracking
   and Files for staging, configuration and encrypted sessions.
 - Database has been provisioned and its required indexes explicitly verified.
-- A Workfront administrator has completed installation/subscription setup.
-  Self-hosted deployments block normal access until both subscriptions are confirmed.
+- A Workfront administrator is available to complete the first
+  installation/subscription setup through step 5. The setup panel can open
+  before initialization; ordinary-user access and submissions require successful
+  setup. Self-hosted deployments require both subscriptions to be confirmed.
 - The backend mode and public OAuth client IDs match the frontend configuration.
 - Backend `ALLOWED_ORIGINS`, `WORKFRONT_PROXY_ALLOWED_ORIGINS`, and
   `OAUTH_ALLOWED_ORIGINS` allow the exact local iframe origin:
   **`https://localhost:5241`**. Preserve other required origins.
-- Upload storage CORS allows that origin and the required upload headers.
-  Backend CORS alone is not sufficient for direct storage uploads.
+- Direct upload-storage CORS must also be verified from that origin during the
+  live submission test. Backend CORS alone does not prove storage readiness.
 - The backend supports the current tenant upload capabilities, including valid
   concurrency limits. An older backend may reject the current panel.
 
@@ -192,9 +199,10 @@ Important configuration behavior:
 - After configuration changes, restart the development server and refresh the
   add-on in Express. Repackage distribution builds; an existing ZIP is unchanged.
 
-The backend's `npm run workspace:use` helper can populate the allowed public
-values from a workspace export; see its README for usage. Do not edit
-[config.ts](src/config.ts) to switch workspaces.
+For a new workspace, enter the public values manually from the backend handoff.
+The backend's optional workspace helper is not a fresh-install bootstrap; see
+its README before using it. Do not edit [config.ts](src/config.ts) to switch
+workspaces.
 
 ## 4. Run locally in Adobe Express
 
@@ -350,6 +358,79 @@ fails. Keep the error's request/reference IDs, refresh status, and use
 **Resume unfinished update** when offered. An unknown write outcome must be
 reconciled before another attempt; a new submission can create duplicate files.
 Local mocked tests do not replace this end-to-end verification.
+
+## 6. Package and install in Express
+
+This is the Express add-on deployment step, separate from App Builder deployment.
+For the private pilot, use a **private distribution link**. Public Marketplace
+submission is a separate review/release process, not part of this setup.
+
+### Choose the backend and create a listing
+
+1. Use the backend workspace already tested in steps 4-5, or prepare a separate
+   release workspace using the backend README. Copy only its public values into
+   this frontend's `.env`; changing workspaces requires a new build.
+2. In Express, open **Manage add-ons** from the Add-on Development area or the
+   home page's Add-ons area. Select **Create new** and choose a unique listing
+   name (25 characters maximum); use your existing listing for an update.
+3. In the listing's **Settings**, record the exact HTTPS origin of its hosted
+   subdomain. Do not infer it from the App Builder namespace or OAuth callback.
+4. Follow the backend README's
+   [origin configuration](https://github.com/hardmanad/ab_expressuraproxy#4-configure-the-application)
+   and [deployment](https://github.com/hardmanad/ab_expressuraproxy#6-build-and-deploy) steps to add
+   that origin to all three action allowlists and verify direct storage CORS.
+   Keep the local development origin if you still need it. These changes belong
+   in the backend checkout; this ZIP cannot update backend policies.
+
+Review [src/manifest.json](src/manifest.json) for the add-on name, version and
+entry points before packaging. Its `testId` is a local-development identity,
+not an App Builder namespace or OAuth client ID. Keep the listing and add-on
+identity stable for updates; existing Express metadata is scoped to that identity.
+
+### Build the distribution ZIP
+
+From this frontend checkout, using Node.js 24:
+
+```sh
+nvm use
+npm test
+EXPRESS_ADDON_DEVTOOLS=false npm run package
+unzip -l dist.zip
+```
+
+Omit `nvm use` if you installed Node without nvm. `npm run package` runs
+typechecking, rebuilds the panel and Document Sandbox, and creates `dist.zip`.
+The ZIP must have `manifest.json`, `index.html`, `index.js` and `sandbox.js` at
+its root, not inside a wrapping `dist/` directory. Use the CLI-generated ZIP;
+do not include environment files, workspace exports or hidden files.
+Adobe currently limits the package to 50 MB; see its
+[private-distribution guide](https://developer.adobe.com/express/add-ons/docs/guides/build/distribute/private-dist)
+for current validation requirements.
+
+### Upload, install and verify
+
+1. In your listing's **Private link** tab, select **Create private link** (or
+   update the existing link), then upload the new `dist.zip`.
+2. Wait for package verification, add release notes and the
+   [144 x 144 icon](branding/workfront-approvals-144.png), then select **Save and
+   create private link** and copy the generated link.
+3. Open that link with an intended test account, install the add-on, and open it
+   inside an Express document. This installed build is hosted by Express;
+   `npm start` is not required and can be stopped.
+4. Repeat sign-in and a small submission from the installed build. Verify
+   uploads, approvals, versioning/recall, and reopen/remembered access with
+   administrator and ordinary-user accounts as applicable. Local testing alone
+   does not verify the hosted origin or packaged configuration.
+5. For each update, rebuild/package and upload a new ZIP to the intended
+   listing/link. Editing local source or restarting `npm start` cannot update an
+   installed private-link build.
+
+A private link does not grant external-organization OAuth/API entitlements,
+restrict installation to one customer, or constitute Marketplace release approval.
+External-customer certification, commercial connector support, and production
+operations remain release gates. Do not publish the pilot as a production-ready
+multi-tenant product. App Builder/Exchange publication and Express add-on
+distribution are separate operations.
 
 ## Working with existing submissions
 
@@ -509,45 +590,14 @@ The panel does not call Workfront or its approval connector directly. Consult
 the backend repository for API contracts, storage/worker deployment, subscription
 lifecycle, secret rotation, and production-readiness requirements.
 
-## Package and privately distribute
-
-After local checks and a successful live test:
-
-```sh
-npm run typecheck
-npm test
-EXPRESS_ADDON_DEVTOOLS=false npm run package
-```
-
-This uses the workspace and service mode selected above and produces `dist.zip`
-with the manifest at its root. Do not assume a checked-in or previously generated
-ZIP matches your current configuration.
-
-1. Deploy the compatible backend first, preferably while no submissions/uploads
-   are active.
-2. In Express **Manage add-ons**, open your listing's **Private link** tab,
-   upload the ZIP, add release notes and the
-   [144 x 144 icon](branding/workfront-approvals-144.png), and create/copy the link.
-3. Add that listing's exact hosted iframe origin, without a trailing slash, to
-   the backend and upload-storage CORS configuration and deploy those changes.
-4. Test the installed build with the intended administrator and ordinary-user
-   accounts before sharing more widely. Verify sign-in, upload, approval,
-   versioning/recall, and reopen/remembered access as applicable.
-
-A private link does not grant external-organization OAuth/API entitlements,
-restrict installation to one customer, or constitute Marketplace release approval.
-External-customer certification, commercial connector support, and production
-operations remain release gates. Do not publish the pilot as a production-ready
-multi-tenant product.
-
 ## One maintained source tree and release handoff
 
 Use the same revision of each repository for both profiles. Select the profile
 and matching workspace settings at build/deployment time; do not maintain new
 features independently on mode-named branches.
 
-The unified implementation is staged on `multi-tenant` for review. `main` is the
-intended canonical development branch after explicit release/branch approval:
+Use reviewed, compatible frontend/backend revisions for a release. Git branches
+do not select the Console workspace or replace ignored environment files:
 
 1. Review and commit the intentional changes in both repositories; do not discard
    unrelated work. Record the paired frontend/backend revisions.
@@ -555,22 +605,22 @@ intended canonical development branch after explicit release/branch approval:
    both profiles. Check tracked sources and generated bundles for private
    credentials, operational logs and customer/workspace exports without printing
    sensitive values. Inspect Git history separately before making repositories public.
-3. Confirm branch ancestry and clean/understood worktrees. Fast-forward `main`
-   when possible; otherwise use a reviewed normal merge that preserves divergent
-   work. Never reset, force-push, or delete old branches to achieve convergence.
+3. Confirm clean/understood worktrees and the intended release revision. Changing
+   branches is not a deployment, and frontend/backend revisions are paired
+   separately from workspace configuration.
 4. Use fresh test workspaces for operator-approved Database provisioning,
    administrator initialization, ordinary-user OAuth, event delivery and terminal
    subscription cleanup. Offline tests cannot certify these external services.
 5. Only after separate authorization, push the reviewed revisions and perform
    deployment, packaging/distribution or repository-publication steps.
 
-Historical mode branches and `production` remain release references until an
-operator explicitly decides their disposition. Building either profile does not
+Building either profile does not
 move branches, deploy actions, create subscriptions or make the repositories public.
 
 ## Further reading
 
 - [Required App Builder backend](https://github.com/hardmanad/ab_expressuraproxy)
+- [Express private distribution](https://developer.adobe.com/express/add-ons/docs/guides/build/distribute/private-dist)
 - [Adobe Express development tools and sideloading](https://developer.adobe.com/express/add-ons/docs/guides/getting-started/local-development/dev-tooling)
 - [Express OAuth SDK](https://developer.adobe.com/express/add-ons/docs/references/addonsdk/app-oauth)
 - [Adobe user-authentication implementation guide](https://developer.adobe.com/developer-console/docs/guides/authentication/UserAuthentication/implementation)
