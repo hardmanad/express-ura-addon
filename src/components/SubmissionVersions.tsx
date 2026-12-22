@@ -3,7 +3,7 @@ import { Button } from "@swc-react/button";
 import { ProgressCircle } from "@swc-react/progress-circle";
 import type { AddOnSDKAPI } from "@adobe/ccweb-add-on-sdk-types/iframe-ui";
 import { AppEvent } from "https://express.adobe.com/static/add-on-sdk/sdk.js";
-import type { ConnectionSettings } from "../config";
+import { SERVICE_MODE, type ConnectionSettings } from "../config";
 import type { ApprovalTemplate, TemplateSummary } from "../contracts/approvals";
 import { receiptMatchesConnection, type SubmissionReceipt, type ReceiptContext } from "../contracts/receipts";
 import { isPageExport, type SubmissionGroup, type VersionContext, type GroupReference } from "../contracts/versioning";
@@ -632,7 +632,7 @@ export default function SubmissionVersions({ sdk, settings, revision, onOpen, on
         {cleanupError && <p role="alert" className="error">{cleanupError}</p>}
         {historyNotice && <p className="hint">{historyNotice}</p>}
         {notice && <p role="status">{notice}</p>}
-        {!selected && !adopting && !recall && previousBundles.length > 0 && <ReconnectPreviousSubmissions sdk={sdk} settings={settings}
+        {SERVICE_MODE === "multiTenant" && !selected && !adopting && !recall && previousBundles.length > 0 && <ReconnectPreviousSubmissions sdk={sdk} settings={settings}
             key={`${settings.tenantConnection?.connectionId}:${settings.workfrontHost}`} bundles={previousBundles}
             externalBusy={externalBusy || (busy && !connectionReviewOpen)} onOpen={open => {
                 setConnectionReviewOpen(open); onOpen(open);

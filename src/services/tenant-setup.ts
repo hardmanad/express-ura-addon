@@ -102,7 +102,9 @@ async function authenticateTenantAction(
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${token.access_token}` },
         body: JSON.stringify({ operation, host: canonicalHost })
-    }, z.object({ requestId: z.string().min(1), data: tenantConnectionSchema }).strict(),
+    }, z.object({ requestId: z.string().min(1), data: tenantConnectionSchema.extend({
+        serviceMode: z.literal("multiTenant")
+    }) }).strict(),
     operation === "connectTenantOrganization" ? 150_000 : undefined);
     if (report.data.workfrontHost !== canonicalHost) {
         throw new IntegrationError("The registered connection does not match the supplied Workfront instance.", "INVALID_RESPONSE");

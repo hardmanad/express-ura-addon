@@ -46,18 +46,18 @@ For local development, you need:
 - A Workfront instance with ESM-backed projects, the required Frame.io/Unified
   Approval integration, an accessible document approval template, and permission
   to upload documents and request approvals.
-- A **Workfront System Administrator** for first-time multi-tenant onboarding.
+- A **Workfront System Administrator** for first-time setup in either mode.
   Ordinary users can connect after their instance is configured.
 
 Choose the frontend mode to match the backend:
 
 | Mode | Use it for | Connection screen |
 | --- | --- | --- |
-| `singleTenant` | An existing deployment pinned to one Workfront instance | **Connect to Workfront** |
+| `singleTenant` | A fresh customer-owned deployment pinned to one Workfront instance | **Sign in to Workfront**, no hostname input; separate administrator setup |
 | `multiTenant` | The private pilot with administrator-registered customer instances | Workfront customer subdomain and **Sign in to registered instance** |
 
 Set `EXPRESS_ADDON_SERVICE_MODE` in the frontend and `SERVICE_MODE` in the backend
-to the same value. The frontend defaults to `singleTenant` when unset.
+to the same explicit value. Builds require both the mode and public workspace values.
 The workspace name does not select the mode, and the panel never guesses or
 falls back to the other authentication flow.
 
@@ -102,9 +102,9 @@ additional_info.roles`; remembered Web App sign-in also requests `offline_access
 These scopes are defined in the frontend, not configured through its environment
 variables. Match the approved credentials and backend authorization requirements;
 do not guess additional scopes or disable authentication to make sign-in pass.
-Single-tenant deployments may also encounter the shared proxy validator's
-`read_organizations` requirement; resolve that with the backend configuration
-and approved authorization design.
+Both modes verify the individual's Workfront customer and organization binding.
+The backend uses a separate service credential for Database access, never for
+Workfront mutations. That credential and all of its secrets stay backend-only.
 
 Keep the Web App client secret, token-encryption key, Runtime keys, and all other
 secrets **only on the backend**, following its README. Never copy a backend
@@ -115,8 +115,12 @@ environment file or Developer Console workspace export into this repository.
 Before starting the panel, confirm:
 
 - The compatible `workfront-proxy`, `approval-proxy`, `oauth-code-exchange`,
-  `oauth-session`, and private upload worker are deployed. Multi-tenant use also
-  needs its tenant storage and deletion-event services configured.
+  `oauth-session`, private upload worker, Database recovery and deletion-event
+  services are deployed. Both profiles use connection-scoped Database tracking
+  and Files for staging, configuration and encrypted sessions.
+- Database has been provisioned and its required indexes explicitly verified.
+- A Workfront administrator has completed installation/subscription setup.
+  Self-hosted deployments block normal access until both subscriptions are confirmed.
 - The backend mode and public OAuth client IDs match the frontend configuration.
 - Backend `ALLOWED_ORIGINS`, `WORKFRONT_PROXY_ALLOWED_ORIGINS`, and
   `OAUTH_ALLOWED_ORIGINS` allow the exact local iframe origin:
@@ -166,22 +170,23 @@ backend mode.
 | `EXPRESS_ADDON_PROXY_BASE_URL` | Namespaced HTTPS Runtime **package** URL, not an individual action URL; normally ends in `/api/v1/web/expressuraproxy` |
 | `EXPRESS_ADDON_OAUTH_SPA_CLIENT_ID` | Public SPA client ID |
 | `EXPRESS_ADDON_OAUTH_WEB_CLIENT_ID` | Public Web App client ID, not its secret |
-| `EXPRESS_ADDON_IMS_ORG_ID` | Publisher's configured IMS organization ID, ending in `@AdobeOrg` |
+| `EXPRESS_ADDON_IMS_ORG_ID` | Deployment organization ID, ending in `@AdobeOrg`; fixed customer org for self-hosted |
 | `EXPRESS_ADDON_WORKFRONT_HOST` | Workfront hostname only, without `https://` or a path; required in the five-value group even for multi-tenant builds |
-| `EXPRESS_ADDON_SERVICE_MODE` | Exactly `singleTenant` or `multiTenant`; defaults to `singleTenant` |
+| `EXPRESS_ADDON_SERVICE_MODE` | Exactly `singleTenant` or `multiTenant`; explicitly required for builds |
 | `EXPRESS_ADDON_DEVTOOLS` | Exactly `true` or `false`; defaults to `true`. `false` removes developer tools and disables source maps |
 
 Important configuration behavior:
 
 - The four public action URLs derive from the one proxy base URL.
-- With **none** of the five workspace variables set, the build uses the
-  publisher-specific private Stage values in
-  [deployment.defaults.json](src/deployment.defaults.json). They are not a
-  universal working configuration or a guarantee of access.
+- Builds reject missing workspace values. The checked-in
+  [deployment.defaults.json](src/deployment.defaults.json) contains nonworking
+  example values for tests, not a maintainer or customer deployment fallback.
 - Set all five workspace values together. Partial or invalid values fail the
   build. If any of those five are exported in your shell, the shell must supply
   the entire group; it does not fill gaps from `.env`.
-- Service mode and developer-tools settings can be changed independently.
+- Service mode is a deployment profile, not a live toggle. Select a separate App
+  Builder workspace for another profile. Initialized mode/host/org/namespace
+  changes are rejected. Developer-tools settings do not re-enable manual-token sign-in.
 - These values are public and embedded in the build. `.env` is ignored by Git,
   but that does **not** make its frontend values secret.
 - After configuration changes, restart the development server and refresh the
@@ -271,15 +276,46 @@ reconciliation; it does not automatically retry OAuth or subscription creation.
 
 ### Single-tenant deployment
 
-Select **Connect to Workfront** and complete Adobe sign-in. **Remember this
+This profile supports **fresh installations only**, not an in-place upgrade of
+legacy JSON-tracking deployments. Use a new App Builder workspace with the
+fixed `WORKFRONT_HOST`, `IMS_ORG_ID`, Database configuration and matching public
+frontend settings. No customer enters a subdomain or grants publisher connection permission.
+
+A Workfront system administrator first opens **Workfront administrator setup**
+and selects **Sign in and set up installation**. Setup verifies the configured
+customer/organization, initializes one stable Database-backed connection, and
+automatically provisions both managed deletion subscriptions. Interrupted setup
+must reconcile the same installation. Ordinary users cannot initialize it, and
+normal access, including submission history, remains blocked until setup completes.
+
+Then select **Sign in to Workfront** using your own Adobe account. **Remember this
 browser for up to 30 days** uses the Web App credential; uncheck it for a
-memory-only SPA session. Connection checks read project/template access before
-opening the submission form.
+memory-only SPA session. Both options use the same verified connection and optimized
+upload/approval pipeline. Workfront actions run as the signed-in user.
 
 **Check panel-only sign-in** is a separate, read-only diagnostic. It does not
 connect the panel, save a remembered session, or test the Web App refresh flow.
 A successful Adobe identity check alone does not establish backend organization,
 Workfront, or approval access.
+
+### Tracking and self-hosted removal
+
+Both profiles share the Database workflow engine: intents, groups, operation
+claims, document locks, events and deletion evidence are independently tracked.
+Files still stores staged binaries, routing/registry configuration and encrypted
+OAuth sessions. Database tracking does not remove live upload quotas, per-group
+limits or Express document-metadata quotas. Both profiles require verified
+Database tracking; the backend no longer supports legacy Files-backed tenant
+tracking or migration commands. Existing tenants must already be migrated.
+
+For self-hosted removal, a Workfront administrator prepares uninstall by removing
+only this installation's managed subscriptions. The cleanup action preserves
+Workfront documents/approvals and local tracking, fences new activity, and reconciles
+uncertain removals instead of deleting unrelated subscriptions. The operator then
+deletes the intended App Builder project/resources manually. Do not delete the
+project first and leave Workfront sending notifications to a missing endpoint.
+Project deletion is not a promise of immediate erasure of all retained platform data;
+follow the backend's resource-deletion and retention guidance.
 
 ### Make your first submission
 
@@ -301,7 +337,7 @@ Use a design and Workfront project you intend to modify:
    in Workfront and Frame.io.
 
 Whole-document PNG/JPG exports can create multiple files. Each gets its own
-document and approval, displayed together as one submission. Tenant uploads and
+document and approval, displayed together as one submission. Connection-scoped uploads and
 approvals can overlap; a partial result is not reported as group success.
 The checklist distinguishes validation, Express export (including video rendering),
 upload, and approval creation. Post-export submission preparation is included in
@@ -421,17 +457,10 @@ API. No separate frontend lint script is defined.
 
 ### Developer tools
 
-In `singleTenant` builds with `EXPRESS_ADDON_DEVTOOLS=true`, activate the
-**Workfront approvals** heading five times within two seconds (click or keyboard)
-to reveal **Developer connection**. It accepts manual tokens and trusted proxy
-URLs; values stay in panel memory. **Hide developer tools** turns it off.
-This visibility setting is not an authorization boundary.
-
-Multi-tenant builds do not expose the legacy connection form or heading trigger.
-For distribution, set `EXPRESS_ADDON_DEVTOOLS=false` to remove developer tools
-and disable source maps. SessionID developer connections do not support version
-updates, and selecting SessionID does not add that authentication type to the
-separate approval connector.
+Both profiles use individual OAuth. Manual tokens, SessionID connections and
+hostname/proxy overrides are not supported connection screens, even in developer
+builds. For distribution, set `EXPRESS_ADDON_DEVTOOLS=false` to disable source maps.
+The read-only sign-in diagnostic remains separate from normal sign-in and setup.
 
 ### Timing diagnostics
 
@@ -510,6 +539,34 @@ restrict installation to one customer, or constitute Marketplace release approva
 External-customer certification, commercial connector support, and production
 operations remain release gates. Do not publish the pilot as a production-ready
 multi-tenant product.
+
+## One maintained source tree and release handoff
+
+Use the same revision of each repository for both profiles. Select the profile
+and matching workspace settings at build/deployment time; do not maintain new
+features independently on mode-named branches.
+
+The unified implementation is staged on `multi-tenant` for review. `main` is the
+intended canonical development branch after explicit release/branch approval:
+
+1. Review and commit the intentional changes in both repositories; do not discard
+   unrelated work. Record the paired frontend/backend revisions.
+2. Run each repository's full offline tests and configuration/build checks for
+   both profiles. Check tracked sources and generated bundles for private
+   credentials, operational logs and customer/workspace exports without printing
+   sensitive values. Inspect Git history separately before making repositories public.
+3. Confirm branch ancestry and clean/understood worktrees. Fast-forward `main`
+   when possible; otherwise use a reviewed normal merge that preserves divergent
+   work. Never reset, force-push, or delete old branches to achieve convergence.
+4. Use fresh test workspaces for operator-approved Database provisioning,
+   administrator initialization, ordinary-user OAuth, event delivery and terminal
+   subscription cleanup. Offline tests cannot certify these external services.
+5. Only after separate authorization, push the reviewed revisions and perform
+   deployment, packaging/distribution or repository-publication steps.
+
+Historical mode branches and `production` remain release references until an
+operator explicitly decides their disposition. Building either profile does not
+move branches, deploy actions, create subscriptions or make the repositories public.
 
 ## Further reading
 

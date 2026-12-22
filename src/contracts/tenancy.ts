@@ -3,7 +3,7 @@ import { z } from "zod";
 export const organizationIdSchema = z.string().regex(/^[a-fA-F0-9]{24}@AdobeOrg$/);
 export const hostSchema = z.string().regex(/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.my\.workfront\.(?:adobe\.com|com)$/);
 export const tenantConnectionSchema = z.object({
-    serviceMode: z.literal("multiTenant"),
+    serviceMode: z.enum(["singleTenant", "multiTenant"]),
     registered: z.literal(true),
     tenantId: z.string().regex(/^[A-Za-z0-9_-]{16,128}$/),
     connectionId: z.string().regex(/^[A-Za-z0-9_-]{16,128}$/),

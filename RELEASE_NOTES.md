@@ -1,5 +1,26 @@
 # Workfront Approvals - Release notes
 
+## Unreleased - Unified deployment profiles
+
+- Remove legacy Files-backed tenant tracking and migration support from the
+  matching backend. Both profiles require Database authority; existing migrated
+  identities and immutable routing markers are preserved.
+
+- Maintain one frontend source tree for self-hosted and publisher-hosted deployments.
+- Fresh self-hosted installations use a fixed host/organization, administrator-only
+  Database and deletion-subscription setup, and individual OAuth with remembered
+  or panel-only sign-in. Normal access remains blocked before setup.
+- Use the same capability-driven concurrent upload/approval pipeline in both profiles.
+- Add administrator uninstall preparation for owned subscriptions, without deleting
+  Workfront content or local tracking.
+- Require explicit build settings; remove maintainer-specific fallback credentials
+  and manual-token connection screens.
+- Different profiles require separate App Builder workspaces. Existing legacy
+  single-tenant JSON installations are not migrated by this release.
+
+Requires the matching unified backend. No live deployment or public publication
+is performed by building this frontend.
+
 ## 1.0.2 - Private link version
 
 - Repackage the 1.0.1 release with manifest version 1.0.2 for a new Private link version in Adobe Express Add-on Manager.

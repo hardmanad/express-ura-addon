@@ -2,7 +2,8 @@ import type { AddOnSDKAPI, ClientStorage } from "@adobe/ccweb-add-on-sdk-types/i
 import { z } from "zod";
 import {
     DEFAULT_APPROVAL_PROXY_URL, DEFAULT_WORKFRONT_PROXY_URL, OAUTH_SCOPES, OAUTH_SESSION_URL,
-    OAUTH_SESSION_STORAGE_KEY, OAUTH_WEB_CLIENT_ID, SERVICE_MODE, validateConnection, type ConnectionSettings
+    OAUTH_SESSION_STORAGE_KEY, OAUTH_WEB_CLIENT_ID, SERVICE_MODE, DEFAULT_WORKFRONT_HOST, DEFAULT_IMS_ORG_ID,
+    validateConnection, type ConnectionSettings
 } from "../config";
 import { hostSchema, tenantConnectionSchema } from "../contracts/tenancy";
 import { authorizeCode, connectionFromToken, tokenSchema } from "./oauth";
@@ -52,7 +53,8 @@ function sameTenant(settings: ConnectionSettings, expected: Pick<SavedTenant, "w
         settings.tenantConnection?.tenantId === expected.tenantId && settings.tenantConnection?.connectionId === expected.connectionId;
 }
 
-async function requestAccess(body: object, host?: string, timeoutMs?: number): Promise<ConnectionSettings> {
+async function requestAccess(body: object, host?: string, timeoutMs?: number,
+    expectedMode: "singleTenant" | "multiTenant" = "multiTenant"): Promise<ConnectionSettings> {
     const started = Date.now();
     const data = await sessionRequest(body, sessionResponseSchema, timeoutMs);
     if (data.sessionExpiresAt > Date.now() + 30 * 24 * 60 * 60 * 1000 + 60_000) {
@@ -62,7 +64,12 @@ async function requestAccess(body: object, host?: string, timeoutMs?: number): P
     if (host ? !connection || connection.workfrontHost !== host : connection !== undefined) {
         throw new IntegrationError("The session response does not match the requested connection.", "INVALID_RESPONSE");
     }
+    if (connection && (connection.serviceMode !== expectedMode ||
+        (expectedMode === "singleTenant" && connection.imsOrgId !== DEFAULT_IMS_ORG_ID))) {
+        throw new IntegrationError("The backend mode or organization does not match this add-on deployment.", "DEPLOYMENT_MISMATCH");
+    }
     const settings = validateConnection({
+        ...(expectedMode === "singleTenant" && connection ? { serviceMode: "singleTenant" as const } : {}),
         ...(connection ? {
             workfrontHost: connection.workfrontHost, imsOrgId: connection.imsOrgId,
             workfrontProxyUrl: DEFAULT_WORKFRONT_PROXY_URL, proxyUrl: DEFAULT_APPROVAL_PROXY_URL,
@@ -76,10 +83,10 @@ async function requestAccess(body: object, host?: string, timeoutMs?: number): P
     return settings;
 }
 
-async function revokeSession(sessionId: string, host?: string): Promise<void> {
+async function revokeSession(sessionId: string, host?: string, fixed = false): Promise<void> {
     connections.delete(sessionId);
-    await sessionRequest({ operation: host ? "disconnectTenant" : "disconnect", sessionId,
-        ...(host ? { host } : {}) }, z.object({ disconnected: z.literal(true) }));
+    await sessionRequest({ operation: fixed ? "disconnectFixed" : host ? "disconnectTenant" : "disconnect", sessionId,
+        ...(host && !fixed ? { host } : {}) }, z.object({ disconnected: z.literal(true) }));
 }
 
 export async function startRememberedSession(
@@ -135,8 +142,9 @@ export async function ensureSessionAccess(settings: ConnectionSettings): Promise
     const existing = inFlight.get(sessionId);
     if (existing) return existing;
     const host = settings.tenantConnection ? settings.workfrontHost : undefined;
-    const request = requestAccess({ operation: host ? "resumeTenant" : "resume", sessionId,
-        ...(host ? { host } : {}) }, host).then(value => {
+    const fixed = settings.serviceMode === "singleTenant";
+    const request = requestAccess({ operation: fixed ? "resumeFixed" : host ? "resumeTenant" : "resume", sessionId,
+        ...(host && !fixed ? { host } : {}) }, host, undefined, fixed ? "singleTenant" : "multiTenant").then(value => {
         if (value.oauthSessionId !== sessionId || value.oauthSessionExpiresAt !== settings.oauthSessionExpiresAt ||
             (settings.tenantConnection && !sameTenant(value, {
                 workfrontHost: settings.workfrontHost, imsOrgId: settings.imsOrgId, ...settings.tenantConnection
@@ -148,6 +156,80 @@ export async function ensureSessionAccess(settings: ConnectionSettings): Promise
     }).finally(() => { inFlight.delete(sessionId); });
     inFlight.set(sessionId, request);
     return request;
+}
+
+const FIXED_STORAGE_KEY = `${STORAGE_KEY}.fixed.v1`;
+
+function requireFixedDeployment() {
+    if (SERVICE_MODE !== "singleTenant") {
+        throw new IntegrationError("Fixed-instance sign-in requires a self-hosted deployment.", "DEPLOYMENT_MISMATCH");
+    }
+}
+
+export async function startRememberedFixedSession(
+    oauth: Pick<AddOnSDKAPI["app"]["oauth"], "authorize">, storage: ClientStorage,
+    options: { setupInstallation?: boolean } = {}
+): Promise<ConnectionSettings> {
+    requireFixedDeployment();
+    await disconnectRememberedFixedSession(storage);
+    const code = await authorizeCode(oauth, OAUTH_WEB_CLIENT_ID, `${OAUTH_SCOPES} offline_access`);
+    const settings = await requestAccess({
+        operation: options.setupInstallation ? "setupFixed" : "exchangeFixed", ...code
+    }, DEFAULT_WORKFRONT_HOST, options.setupInstallation ? 150_000 : undefined, "singleTenant");
+    const saved = savedTenantSchema.parse({
+        sessionId: settings.oauthSessionId, sessionExpiresAt: settings.oauthSessionExpiresAt,
+        clientId: OAUTH_WEB_CLIENT_ID, workfrontHost: settings.workfrontHost,
+        imsOrgId: settings.imsOrgId, ...settings.tenantConnection
+    });
+    try {
+        await storage.setItem(FIXED_STORAGE_KEY, saved);
+    } catch (error) {
+        const cleanup = await Promise.allSettled([
+            revokeSession(saved.sessionId, undefined, true), storage.removeItem(FIXED_STORAGE_KEY)
+        ]);
+        throw new IntegrationError(`${errorMessage(error)}${cleanup.some(result => result.status === "rejected")
+            ? " Session cleanup was not confirmed. Use Disconnect before signing in again." : ""}`, "OAUTH_CONNECTION_FAILED");
+    }
+    return settings;
+}
+
+export async function restoreRememberedFixedSession(storage: ClientStorage): Promise<ConnectionSettings | null> {
+    requireFixedDeployment();
+    const raw = await storage.getItem(FIXED_STORAGE_KEY);
+    if (raw === undefined) return null;
+    const saved = savedTenantSchema.safeParse(raw);
+    if (!saved.success || saved.data.workfrontHost !== DEFAULT_WORKFRONT_HOST || saved.data.imsOrgId !== DEFAULT_IMS_ORG_ID) {
+        throw new IntegrationError("The saved connection does not match this fixed installation. Forget it and sign in again.", "SESSION_INVALID");
+    }
+    if (saved.data.sessionExpiresAt <= Date.now()) {
+        await storage.removeItem(FIXED_STORAGE_KEY);
+        throw new IntegrationError("Your remembered connection expired. Sign in again.", "SESSION_EXPIRED");
+    }
+    const settings = await requestAccess({ operation: "resumeFixed", sessionId: saved.data.sessionId },
+        DEFAULT_WORKFRONT_HOST, undefined, "singleTenant");
+    if (settings.oauthSessionId !== saved.data.sessionId || settings.oauthSessionExpiresAt !== saved.data.sessionExpiresAt ||
+        !sameTenant(settings, saved.data)) {
+        connections.delete(settings.oauthSessionId!);
+        throw new IntegrationError("The backend returned a different fixed connection.", "INVALID_RESPONSE");
+    }
+    return settings;
+}
+
+export async function disconnectRememberedFixedSession(storage: ClientStorage, settings?: ConnectionSettings): Promise<void> {
+    requireFixedDeployment();
+    const raw = await storage.getItem(FIXED_STORAGE_KEY);
+    const saved = raw === undefined ? undefined : savedTenantSchema.safeParse(raw);
+    if (saved && !saved.success) {
+        await storage.removeItem(FIXED_STORAGE_KEY);
+        throw new IntegrationError("The invalid browser reference was cleared, but its server session could not be identified.", "SESSION_INVALID");
+    }
+    if (settings && (settings.serviceMode !== "singleTenant" || settings.workfrontHost !== DEFAULT_WORKFRONT_HOST ||
+        settings.imsOrgId !== DEFAULT_IMS_ORG_ID)) {
+        throw new IntegrationError("Disconnect the matching fixed installation.", "DEPLOYMENT_MISMATCH");
+    }
+    const id = settings?.oauthSessionId ?? (saved?.success ? saved.data.sessionId : undefined);
+    if (id) await revokeSession(id, undefined, true);
+    await storage.removeItem(FIXED_STORAGE_KEY);
 }
 
 export async function disconnectRememberedSession(storage: ClientStorage, settings?: ConnectionSettings): Promise<void> {

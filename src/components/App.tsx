@@ -7,7 +7,7 @@ import { Theme } from "@swc-react/theme";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { AddOnSDKAPI } from "@adobe/ccweb-add-on-sdk-types/iframe-ui";
 import { AppEvent } from "https://express.adobe.com/static/add-on-sdk/sdk.js";
-import { DEVELOPER_TOOLS_ENABLED, SERVICE_MODE, type ConnectionSettings as Settings } from "../config";
+import { SERVICE_MODE, type ConnectionSettings as Settings } from "../config";
 import type { ApprovalTemplate, TemplateSummary } from "../contracts/approvals";
 import { ApprovalProxyClient } from "../services/approval-proxy";
 import { ExpressService, EXPORT_CONTENT_TYPES, type ExportFormat, type ExportScope } from "../services/express";
@@ -21,7 +21,8 @@ import ProjectSearch from "./ProjectSearch";
 import SubmissionResults from "./SubmissionResults";
 import type { PreparationPhase } from "./SubmissionChecklist";
 import { disconnectRememberedSession, disconnectRememberedTenantSession, ensureSessionAccess,
-    restoreRememberedSession, rememberedTenantHost, restoreRememberedTenantSession, startRememberedTenantSession } from "../services/session";
+    restoreRememberedFixedSession, disconnectRememberedFixedSession, startRememberedFixedSession,
+    rememberedTenantHost, restoreRememberedTenantSession, startRememberedTenantSession } from "../services/session";
 import SubmissionVersions from "./SubmissionVersions";
 import { isPageExport, type SubmissionGroup } from "../contracts/versioning";
 import { VersioningClient } from "../services/versioning";
@@ -34,8 +35,7 @@ import OrganizationDisabled from "./OrganizationDisabled";
 import { isOrganizationDisabled, isTenantNotConfigured, onOrganizationDisabled, reportDisabledOrganization } from "../services/tenant-access";
 import { forgetTenantBrowserReference } from "../services/session";
 import { startTiming, time } from "../services/timing";
-
-const legacyDeveloperTools = DEVELOPER_TOOLS_ENABLED && SERVICE_MODE === "singleTenant";
+import FixedInstallationManagement from "./FixedInstallationManagement";
 
 function ApprovalForm({ settings, sdk, onReconnect, onSessionExpiredChange, onReceiptSaved, disconnecting, onSubmittingChange, hasSubmissions, uploadsAllowed, healthRevision, interactionDisabled }: {
     settings: Settings;
@@ -85,7 +85,9 @@ function ApprovalForm({ settings, sdk, onReconnect, onSessionExpiredChange, onRe
         setBusy(true);
         onSubmittingChange(true);
         try {
-            const renewed = await startRememberedTenantSession(sdk.app.oauth, sdk.instance.clientStorage, settings.workfrontHost);
+            const renewed = settings.serviceMode === "singleTenant"
+                ? await startRememberedFixedSession(sdk.app.oauth, sdk.instance.clientStorage)
+                : await startRememberedTenantSession(sdk.app.oauth, sdk.instance.clientStorage, settings.workfrontHost);
             onReconnect(renewed);
             setSessionExpired(false);
             setSessionError("");
@@ -383,6 +385,9 @@ export default function App({ addOnUISdk }: { addOnUISdk: AddOnSDKAPI }) {
     const [submitting, setSubmitting] = useState(false);
     const [versionBusy, setVersionBusy] = useState(false);
     const [healthBusy, setHealthBusy] = useState(false);
+    const [cleanupBusy, setCleanupBusy] = useState(false);
+    const [fixedActivityBlocked, setFixedActivityBlocked] = useState(false);
+    const fixedActivityBlockedRef = useRef(false);
     const [uploadsAllowed, setUploadsAllowed] = useState(true);
     const [healthRevision, setHealthRevision] = useState(0);
     const refreshHealthAdmission = useCallback(() => setHealthRevision(value => value + 1), []);
@@ -401,9 +406,15 @@ export default function App({ addOnUISdk }: { addOnUISdk: AddOnSDKAPI }) {
     const [newCustomer, setNewCustomer] = useState(false);
     const [connectionError, setConnectionError] = useState("");
     const [disconnecting, setDisconnecting] = useState(false);
-    const [developerMode, setDeveloperMode] = useState(false);
-    const developerClicks = useRef({ count: 0, started: 0 });
     const [theme, setTheme] = useState<"light" | "dark">(addOnUISdk.app.ui.theme === "dark" ? "dark" : "light");
+    const blockFixedActivity = useCallback(() => {
+        fixedActivityBlockedRef.current = true;
+        setFixedActivityBlocked(true);
+        settingsRef.current = null;
+        setSettings(null);
+        setVersionOpen(false);
+        setUploadsAllowed(false);
+    }, []);
     const showDisabled = useCallback((host: string) => {
         disabledHostRef.current = host;
         settingsRef.current = null;
@@ -432,26 +443,12 @@ export default function App({ addOnUISdk }: { addOnUISdk: AddOnSDKAPI }) {
         setHasSubmissions(false);
         setNewCustomer(true);
     }, []);
-    function handleDeveloperClick() {
-        if (!legacyDeveloperTools) return;
-        const clicks = developerClicks.current;
-        const now = Date.now();
-        if (!clicks.count || now - clicks.started > 2000) {
-            clicks.count = 0;
-            clicks.started = now;
-        }
-        clicks.count++;
-        if (clicks.count === 5) {
-            clicks.count = 0;
-            setDeveloperMode(value => !value);
-        }
-    }
     useEffect(() => {
         let cancelled = false;
         let host: string | undefined;
         async function restore() {
             const storage = addOnUISdk.instance.clientStorage;
-            if (SERVICE_MODE !== "multiTenant") return restoreRememberedSession(storage);
+            if (SERVICE_MODE === "singleTenant") return restoreRememberedFixedSession(storage);
             const remembered = await rememberedTenantHost(storage);
             if (cancelled) return null;
             if (remembered === null) {
@@ -465,7 +462,7 @@ export default function App({ addOnUISdk }: { addOnUISdk: AddOnSDKAPI }) {
             return restoreRememberedTenantSession(storage, host);
         }
         restore().then(value => {
-            if (!cancelled && !disabledHostRef.current) setSettings(value);
+            if (!cancelled && !disabledHostRef.current && !fixedActivityBlockedRef.current) setSettings(value);
         }).catch(async error => {
             if (cancelled) return;
             if (host && isOrganizationDisabled(error)) showDisabled(host);
@@ -506,11 +503,13 @@ export default function App({ addOnUISdk }: { addOnUISdk: AddOnSDKAPI }) {
         setConnectionExpired(false);
     }
     async function disconnect() {
-        if (disconnecting || healthBusy || versionBusy || submitting) return;
+        if (disconnecting || healthBusy || cleanupBusy || versionBusy || submitting) return;
         setDisconnecting(true);
         setConnectionError("");
         try {
-            if (settings?.tenantConnection) {
+            if (SERVICE_MODE === "singleTenant") {
+                await disconnectRememberedFixedSession(addOnUISdk.instance.clientStorage, settings ?? undefined);
+            } else if (settings?.tenantConnection) {
                 await disconnectRememberedTenantSession(addOnUISdk.instance.clientStorage, settings.workfrontHost, settings);
                 setLastTenantHost(settings.workfrontHost);
                 setSignInRequired(false);
@@ -533,11 +532,12 @@ export default function App({ addOnUISdk }: { addOnUISdk: AddOnSDKAPI }) {
         return () => addOnUISdk.app.off(AppEvent.themechange, changeTheme);
     }, [addOnUISdk]);
     const submissionContent = <>
-        {!submitting && <SubmissionVersions sdk={addOnUISdk} settings={settings} revision={receiptRevision}
+        {!submitting && (SERVICE_MODE === "multiTenant" || settings) && <SubmissionVersions sdk={addOnUISdk} settings={settings} revision={receiptRevision}
             onOpen={setVersionOpen} onHistoryLoaded={setHasSubmissions}
-            onBusyChange={setVersionBusy} externalBusy={healthBusy} uploadsAllowed={uploadsAllowed}
+            onBusyChange={setVersionBusy} externalBusy={healthBusy || cleanupBusy} uploadsAllowed={uploadsAllowed}
             onChanged={() => setReceiptRevision(value => value + 1)} />}
         {versionOpen ? null : restoring ? <LoadingIndicator label="Restoring your Workfront connection..." /> :
+            fixedActivityBlocked ? <p role="alert">This installation is preparing uninstall. Use administrator cleanup below to reconcile its status.</p> :
             settings ? uploadsAllowed || !settings.tenantConnection ? <ApprovalForm settings={settings} sdk={addOnUISdk}
                 onReconnect={value => {
                     if (!disabledHostRef.current) {
@@ -545,16 +545,16 @@ export default function App({ addOnUISdk }: { addOnUISdk: AddOnSDKAPI }) {
                         setConnectionExpired(false); setSettings(value);
                     }
                 }}
-                onSessionExpiredChange={setConnectionExpired} disconnecting={disconnecting} interactionDisabled={versionBusy || healthBusy}
+                onSessionExpiredChange={setConnectionExpired} disconnecting={disconnecting} interactionDisabled={versionBusy || healthBusy || cleanupBusy}
                 uploadsAllowed={uploadsAllowed} healthRevision={healthRevision}
                 hasSubmissions={hasSubmissions} onSubmittingChange={setSubmitting}
                 onReceiptSaved={() => setReceiptRevision(value => value + 1)} /> : null :
-                <ConnectionSettings sdk={addOnUISdk} developerMode={legacyDeveloperTools && developerMode}
+                <ConnectionSettings sdk={addOnUISdk} disabled={cleanupBusy}
                     initialHost={lastTenantHost} signInRequired={signInRequired}
                     newCustomer={newCustomer} onUnregistered={showNewCustomer}
                     onDisabled={showDisabled}
                     onConnect={value => {
-                        if (!disabledHostRef.current) {
+                        if (!disabledHostRef.current && !fixedActivityBlockedRef.current) {
                             settingsRef.current = value;
                             setConnectionError(""); setConnectionExpired(false); setUploadsAllowed(true); setConfigurationProblem(false); setNewCustomer(false); setSettings(value);
                         }
@@ -564,21 +564,12 @@ export default function App({ addOnUISdk }: { addOnUISdk: AddOnSDKAPI }) {
         <main className="container" data-theme={theme}>
             <div className="panel-content">
             <header className="panel-header">
-                {legacyDeveloperTools ?
-                    <button type="button" className="eyebrow developer-mode-trigger" onClick={handleDeveloperClick}>Workfront approvals</button> :
-                    <span className="eyebrow">Workfront approvals</span>}
+                <span className="eyebrow">Workfront approvals</span>
                 <h1>{disabledHost ? "Organization access" : configurationProblem ? "Workfront configuration" : settings ? "Submit for approval" : "Connect to Workfront"}</h1>
                 <p className="hint">{disabledHost ? "Your organization's normal integration access is blocked." :
                     configurationProblem ? "Review this connection's administrator configuration." :
                     "Send your Express content for review with Workfront and Frame.io."}</p>
             </header>
-            {legacyDeveloperTools && developerMode && <div className="connection-bar">
-                <span role="status">Developer mode enabled</span>
-                <Button size="s" variant="secondary" onClick={() => {
-                    developerClicks.current.count = 0;
-                    setDeveloperMode(false);
-                }}>Hide developer tools</Button>
-            </div>}
             {connectionError && <p role="alert" className="error">{connectionError}</p>}
             {SERVICE_MODE === "singleTenant" && !settings && connectionError && <Button variant="secondary" disabled={disconnecting} onClick={disconnect}>
                 {disconnecting && <ProgressCircle slot="icon" size="s" indeterminate label="Disconnecting" />}
@@ -588,14 +579,17 @@ export default function App({ addOnUISdk }: { addOnUISdk: AddOnSDKAPI }) {
                 onAccountDeleted={() => forgetTenantBrowserReference(addOnUISdk.instance.clientStorage, disabledHost)}
                 onLeave={leaveDisabled} /> : settings?.tenantConnection ? <SubscriptionHealth
                 key={`${settings.tenantConnection.tenantId}/${settings.tenantConnection.connectionId}`}
-                settings={settings} oauth={addOnUISdk.app.oauth} disabled={submitting || versionBusy || disconnecting}
+                settings={settings} oauth={addOnUISdk.app.oauth} disabled={submitting || versionBusy || disconnecting || cleanupBusy}
                 onBusyChange={setHealthBusy} onStatusChange={handleSubscriptionStatus} onChecked={refreshHealthAdmission}>
                 {submissionContent}</SubscriptionHealth> : submissionContent}
+            {SERVICE_MODE === "singleTenant" && <FixedInstallationManagement sdk={addOnUISdk}
+                disabled={submitting || versionBusy || healthBusy || disconnecting}
+                onBusyChange={setCleanupBusy} onActivityBlocked={blockFixedActivity} />}
             </div>
             {settings && <ConnectedWorkfront host={settings.workfrontHost}
                 label={settings.oauthExpiresAt === undefined ? "Developer connection" :
                     connectionExpired ? "Session expired" : "Connected to Workfront"}
-                disabled={submitting || versionBusy || healthBusy} disconnecting={disconnecting} onDisconnect={disconnect} />}
+                disabled={submitting || versionBusy || healthBusy || cleanupBusy} disconnecting={disconnecting} onDisconnect={disconnect} />}
         </main>
     </Theme>;
 }

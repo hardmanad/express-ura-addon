@@ -16,7 +16,7 @@ const environment = {
 afterEach(() => { vi.unstubAllGlobals(); vi.resetModules(); });
 
 describe("public deployment configuration", () => {
-    it("preserves private Stage behavior by default, and never injects unrelated environment secrets", () => {
+    it("uses non-customer example defaults and never injects unrelated environment secrets", () => {
         expect(readDeployment({ OAUTH_WEB_CLIENT_SECRET: "synthetic-private-value" })).toEqual(defaults);
         const config = readDeployment({ ...environment, OAUTH_WEB_CLIENT_SECRET: "synthetic-private-value" });
         expect(config.proxyBaseUrl).toBe(environment.EXPRESS_ADDON_PROXY_BASE_URL.replace(/\/$/, ""));
@@ -75,5 +75,10 @@ describe("public deployment configuration", () => {
             EXPRESS_ADDON_PROXY_BASE_URL: "https://synthetic-production.adobeioruntime.net/api/v1/web/expressuraproxy" });
         expect(production.sessionStorageKey).not.toBe(config.sessionStorageKey);
         expect(readDeployment(environment).sessionStorageKey).toBe(config.sessionStorageKey);
+        const fixed = readDeployment({ ...environment, EXPRESS_ADDON_SERVICE_MODE: "singleTenant" });
+        const publisher = readDeployment({ ...environment, EXPRESS_ADDON_SERVICE_MODE: "multiTenant" });
+        expect(fixed.sessionStorageKey).not.toBe(publisher.sessionStorageKey);
+        expect(readDeployment({ ...environment,
+            EXPRESS_ADDON_WORKFRONT_HOST: "another.my.workfront.adobe.com" }).sessionStorageKey).not.toBe(fixed.sessionStorageKey);
     });
 });

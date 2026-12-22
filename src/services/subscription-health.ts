@@ -32,7 +32,8 @@ export async function getSubscriptionStatus(settings: ConnectionSettings, signal
 export async function recheckSubscriptionHealth(settings: ConnectionSettings) {
     const connection = requireConnection(settings);
     const report = await requestProxy(settings, settings.workfrontProxyUrl, {
-        operation: "checkTenantSubscriptionHealth", host: settings.workfrontHost, ...connection
+        operation: "checkTenantSubscriptionHealth",
+        ...(settings.serviceMode === "singleTenant" ? {} : { host: settings.workfrontHost, ...connection })
     }, reportSchema, { workfrontToken: false, timeoutMs: 55_000 });
     assertTenantBinding(settings, report.data);
     return report;
@@ -51,7 +52,7 @@ export async function checkSubscriptionHealth(
             headers: { "Content-Type": "application/json", Authorization: `Bearer ${token.access_token}` },
             body: JSON.stringify({
                 operation: repair ? "repairTenantSubscriptions" : "checkTenantSubscriptionHealth",
-                host: settings.workfrontHost, ...connection
+                ...(settings.serviceMode === "singleTenant" ? {} : { host: settings.workfrontHost, ...connection })
             })
         }, reportSchema, 55_000);
         assertTenantBinding(settings, report.data);

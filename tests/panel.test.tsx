@@ -29,6 +29,8 @@ import defaultDeployment from "../src/deployment.defaults.json";
 import OrganizationDisabled from "../src/components/OrganizationDisabled";
 import * as organizationDeletion from "../src/services/organization-deletion";
 import type { OrganizationDeletionContext } from "../src/contracts/organization-deletion";
+import FixedInstallationManagement from "../src/components/FixedInstallationManagement";
+import * as fixedInstallation from "../src/services/fixed-installation";
 
 const buttonActions = vi.hoisted(() => new Map<string, () => void | Promise<void>>());
 const startupEffects = vi.hoisted(() => ({ current: undefined as React.EffectCallback[] | undefined }));
@@ -80,6 +82,109 @@ vi.mock("@spectrum-web-components/theme/express/theme-dark.js", () => ({}));
 vi.mock("@swc-react/theme", () => ({ Theme: ({ children }: React.PropsWithChildren) => <>{children}</> }));
 
 describe("mode-specific sign-in experience", () => {
+    it("checks and confirms fixed cleanup explicitly, then continues the same job without repeating an uncertain start", async () => {
+        const jobId = crypto.randomUUID();
+        const idle: fixedInstallation.FixedCleanup = {
+            serviceMode: "singleTenant", workfrontHost: defaultDeployment.workfrontHost,
+            imsOrgId: defaultDeployment.imsOrgId, jobId: null, phase: "idle", blockers: [], subscriptionsRemoved: false
+        };
+        const removing: fixedInstallation.FixedCleanup = {
+            ...idle, jobId, phase: "removing", blockers: ["SUBSCRIPTION_OUTCOME_UNKNOWN"]
+        };
+        const manage = vi.spyOn(fixedInstallation, "manageFixedCleanup").mockResolvedValueOnce(idle)
+            .mockRejectedValueOnce(new IntegrationError("Response lost.", "NETWORK_ERROR", true))
+            .mockResolvedValueOnce(removing)
+            .mockResolvedValueOnce({ ...removing, phase: "completed", blockers: [], subscriptionsRemoved: true });
+        const oauth = { authorize: vi.fn<AddOnSDKAPI["app"]["oauth"]["authorize"]>() };
+        const blocked = vi.fn();
+        const props = { sdk: { app: { oauth } } as AddOnSDKAPI, disabled: false,
+            onBusyChange: vi.fn(), onActivityBlocked: blocked };
+        const state = { values: new Map<number, unknown>(), index: 0 };
+        const render = () => {
+            state.index = 0;
+            buttonActions.clear();
+            return renderToStaticMarkup(<FixedInstallationManagement {...props} />);
+        };
+        try {
+            versionPanelState.current = state;
+            expect(render()).toContain("does not delete Workfront documents");
+            expect(manage).not.toHaveBeenCalled();
+            await buttonActions.get("Sign in and check cleanup")?.();
+            render();
+            await buttonActions.get("Prepare uninstall")?.();
+            expect(render()).toContain("Keep the App Builder project");
+            await buttonActions.get("Sign in and remove managed subscriptions")?.();
+            expect(render()).toContain("Removal could not be confirmed");
+            await buttonActions.get("Sign in and remove managed subscriptions")?.();
+            expect(manage).toHaveBeenCalledTimes(2);
+            await buttonActions.get("Sign in and check cleanup")?.();
+            render();
+            await buttonActions.get("Sign in and continue cleanup")?.();
+            expect(render()).toContain("Managed subscription removal is confirmed");
+            expect(manage.mock.calls[1]).toEqual([oauth, {
+                operation: "startFixedCleanup", idempotencyKey: expect.stringMatching(/^[a-f0-9-]{36}$/)
+            }]);
+            expect(manage.mock.calls[3]).toEqual([oauth, { operation: "continueFixedCleanup", jobId }]);
+            expect(blocked).toHaveBeenCalled();
+        } finally {
+            versionPanelState.current = undefined;
+            vi.restoreAllMocks();
+        }
+    });
+
+    it("does not mount submission history or request Workfront access before fixed setup/sign-in", async () => {
+        const effects: React.EffectCallback[] = [];
+        let cleanup: ReturnType<React.EffectCallback>;
+        try {
+            vi.stubGlobal("__ADDON_DEPLOYMENT__", { ...defaultDeployment, serviceMode: "singleTenant" });
+            vi.resetModules();
+            const selected = await import("../src/services/session");
+            const restore = vi.spyOn(selected, "restoreRememberedFixedSession").mockResolvedValue(null);
+            const legacy = vi.spyOn(selected, "restoreRememberedSession");
+            const fetch = vi.fn();
+            vi.stubGlobal("fetch", fetch);
+            startupEffects.current = effects;
+            const { default: App } = await import("../src/components/App");
+            const storage = {};
+            const html = renderToStaticMarkup(<App addOnUISdk={{
+                app: { ui: { theme: "light" }, oauth: { authorize: vi.fn() } }, instance: { clientStorage: storage }
+            } as AddOnSDKAPI} />);
+            expect(html).not.toContain("Documents");
+            expect(html).not.toContain("Reconnect");
+            cleanup = effects[0]!();
+            await vi.waitFor(() => expect(restore).toHaveBeenCalledExactlyOnceWith(storage));
+            expect(legacy).not.toHaveBeenCalled();
+            expect(fetch).not.toHaveBeenCalled();
+        } finally {
+            if (typeof cleanup === "function") cleanup();
+            startupEffects.current = undefined;
+            vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.resetModules();
+        }
+    });
+
+    it("requires explicit fixed administrator setup and locks it against competing sign-ins", async () => {
+        let fail: ((error: Error) => void) | undefined;
+        const signIn = vi.spyOn(sessions, "startRememberedFixedSession").mockReturnValue(
+            new Promise((resolve, reject) => { fail = reject; }));
+        const onConnect = vi.fn();
+        const oauth = { authorize: vi.fn<AddOnSDKAPI["app"]["oauth"]["authorize"]>() };
+        const storage = {};
+        try {
+            buttonActions.clear();
+            const html = renderToStaticMarkup(<ConnectionSettings sdk={{
+                app: { oauth }, instance: { clientStorage: storage }
+            } as AddOnSDKAPI} onConnect={onConnect} developerMode />);
+            expect(html).toContain("Workfront system administrator must initialize");
+            expect(html).not.toContain('id="tenant-workfront-host"');
+            const pending = buttonActions.get("Sign in and set up installation")?.();
+            await buttonActions.get("Sign in to Workfront")?.();
+            expect(signIn).toHaveBeenCalledExactlyOnceWith(oauth, storage, { setupInstallation: true });
+            fail?.(new IntegrationError("Administrator required.", "WORKFRONT_ADMIN_REQUIRED"));
+            await pending;
+            expect(onConnect).not.toHaveBeenCalled();
+        } finally { vi.restoreAllMocks(); }
+    });
+
     it("replaces every normal app operation and footer with the disabled screen before administrator verification", async () => {
         try {
             vi.stubGlobal("__ADDON_DEPLOYMENT__", { ...defaultDeployment, serviceMode: "multiTenant" });
@@ -235,9 +340,11 @@ describe("mode-specific sign-in experience", () => {
                     for (const label of ["Check panel-only sign-in", "Developer connection", "Remember this browser for up to 30 days",
                         "Open experimental submission form", "experimental", 'id="workfront-token"']) expect(html).not.toContain(label);
                 } else {
-                    expect(html).toContain("Your review workflow, connected");
+                    expect(html).toContain("Sign in to Workfront");
                     expect(html).toContain("Check panel-only sign-in");
-                    expect(html).toContain("Developer connection");
+                    expect(html).toContain("Workfront administrator setup");
+                    expect(html).not.toContain("Developer connection");
+                    expect(html).not.toContain('id="workfront-host"');
                     expect(html).not.toContain("Sign in to registered instance");
                 }
             }
@@ -887,7 +994,7 @@ describe("sign-in diagnostic results", () => {
             buttonActions.clear();
             renderToStaticMarkup(<ConnectionSettings sdk={{ app: { oauth } } as AddOnSDKAPI} onConnect={onConnect} />);
             const checkClick = buttonActions.get("Check panel-only sign-in");
-            const connectClick = buttonActions.get("Connect to Workfront");
+            const connectClick = buttonActions.get("Sign in to Workfront");
             expect(checkClick).toBeDefined();
             expect(connectClick).toBeDefined();
             const pending = checkClick?.();
@@ -1493,20 +1600,20 @@ describe("submission results", () => {
         expect(renderToStaticMarkup(<GroupRecallActions {...props} contexts={[contexts[0], undefined, contexts[2]]} />)).not.toContain("<button");
     });
 
-    it("hides manual credentials by default and reveals them only in developer mode", () => {
+    it("keeps fixed-instance sign-in OAuth-only even when developer mode is requested", () => {
         const props = { sdk: { app: { oauth: { authorize: vi.fn<AddOnSDKAPI["app"]["oauth"]["authorize"]>() } } } as AddOnSDKAPI, onConnect: vi.fn() };
         const normal = renderToStaticMarkup(<ConnectionSettings {...props} />);
         expect(normal).toContain(">Check panel-only sign-in</button>");
-        expect(normal).toContain(">Connect to Workfront</button>");
+        expect(normal).toContain(">Sign in to Workfront</button>");
         expect(normal).not.toContain("Developer connection");
         expect(normal).not.toContain("Workfront access token");
         expect(normal).not.toContain("proxy action URL");
         const developer = renderToStaticMarkup(<ConnectionSettings {...props} developerMode />);
-        expect(developer).toContain(">Connect to Workfront</button>");
-        expect(developer).toContain("<summary>Developer connection</summary>");
-        expect(developer).toContain("Workfront access token");
-        expect(developer).toContain("Workfront proxy action URL");
-        expect(developer).toContain("Approval proxy action URL");
+        expect(developer).toContain(">Sign in to Workfront</button>");
+        expect(developer).toContain("Sign in and set up installation");
+        for (const forbidden of ["Developer connection", "Workfront access token", "proxy action URL", 'id="workfront-host"']) {
+            expect(developer).not.toContain(forbidden);
+        }
     });
 
     it("does not reveal manual credentials when developer tools are disabled in the build", async () => {
@@ -1516,7 +1623,7 @@ describe("submission results", () => {
             const HardenedSettings = (await import("../src/components/ConnectionSettings")).default;
             const html = renderToStaticMarkup(<HardenedSettings sdk={{ app: { oauth: { authorize: vi.fn<AddOnSDKAPI["app"]["oauth"]["authorize"]>() } } } as AddOnSDKAPI}
                 onConnect={vi.fn()} developerMode />);
-            expect(html).toContain(">Connect to Workfront</button>");
+            expect(html).toContain(">Sign in to Workfront</button>");
             expect(html).not.toContain("Developer connection");
             expect(html).toContain(">Check panel-only sign-in</button>");
             expect(html).not.toContain("Workfront access token");

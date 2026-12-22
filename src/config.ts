@@ -21,6 +21,7 @@ export const UPLOAD_POLL_INTERVAL_MS = 2000;
 export const UPLOAD_POLL_TIMEOUT_MS = 12 * 60_000;
 
 export interface ConnectionSettings {
+    serviceMode?: "singleTenant" | "multiTenant";
     workfrontHost: string;
     workfrontToken: string;
     workfrontTokenType: "Bearer" | "sessionID";
@@ -35,6 +36,9 @@ export interface ConnectionSettings {
 }
 
 export function validateConnection(settings: ConnectionSettings): ConnectionSettings {
+    if (settings.serviceMode !== undefined && !["singleTenant", "multiTenant"].includes(settings.serviceMode)) {
+        throw new Error("The connection service mode is invalid.");
+    }
     const workfrontHost = settings.workfrontHost.trim().toLowerCase();
     if (!/^[a-z0-9-]+(?:\.my)?\.workfront(?:\.adobe)?\.com$/.test(workfrontHost)) {
         throw new Error("Enter a Workfront hostname, without a scheme, port, or path.");
@@ -75,6 +79,7 @@ export function validateConnection(settings: ConnectionSettings): ConnectionSett
         throw new Error("The remembered tenant connection is invalid. Sign in again.");
     }
     return {
+        ...(settings.serviceMode ? { serviceMode: settings.serviceMode } : {}),
         workfrontHost,
         workfrontToken,
         workfrontTokenType: settings.workfrontTokenType,

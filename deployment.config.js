@@ -42,10 +42,12 @@ function readDeployment(environment, overrides = {}) {
         !/^[a-z0-9-]+(?:\.my)?\.workfront(?:\.adobe)?\.com$/.test(deployment.workfrontHost)) {
         throw new Error("Deployment client IDs, IMS organization and Workfront hostname must be valid public configuration.");
     }
-    deployment.sessionStorageKey = deployment.proxyBaseUrl === defaults.proxyBaseUrl &&
+    deployment.sessionStorageKey = serviceMode === "multiTenant" && deployment.proxyBaseUrl === defaults.proxyBaseUrl &&
         deployment.webClientId === defaults.webClientId ? defaults.sessionStorageKey :
         `workfront.oauthSession.v2.${createHash("sha256")
-            .update(JSON.stringify([deployment.proxyBaseUrl, deployment.webClientId])).digest("hex")}`;
+            .update(JSON.stringify(serviceMode === "singleTenant"
+                ? [deployment.proxyBaseUrl, deployment.webClientId, serviceMode, deployment.workfrontHost, deployment.imsOrgId]
+                : [deployment.proxyBaseUrl, deployment.webClientId])).digest("hex")}`;
     return deployment;
 }
 
