@@ -10,3 +10,5 @@ coverage/
 *.har
 *.pem
 *.key
+/*.png
+/Failed Oauth Login Cross IMS Org.png
