@@ -15,7 +15,8 @@ const environment = {
 };
 for (const name of [
     "EXPRESS_ADDON_SERVICE_MODE", "EXPRESS_ADDON_PROXY_BASE_URL", "EXPRESS_ADDON_OAUTH_SPA_CLIENT_ID",
-    "EXPRESS_ADDON_OAUTH_WEB_CLIENT_ID", "EXPRESS_ADDON_IMS_ORG_ID", "EXPRESS_ADDON_WORKFRONT_HOST"
+    "EXPRESS_ADDON_OAUTH_WEB_CLIENT_ID", "EXPRESS_ADDON_IMS_ORG_ID",
+    ...(environment.EXPRESS_ADDON_SERVICE_MODE === "singleTenant" ? ["EXPRESS_ADDON_WORKFRONT_HOST"] : [])
 ]) {
     if (!environment[name]?.trim()) throw new Error(`Set ${name} explicitly before building the add-on.`);
 }

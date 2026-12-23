@@ -1,4 +1,5 @@
 import { createRequire } from "node:module";
+import { spawnSync } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import defaults from "../src/deployment.defaults.json";
 const { readDeployment }: {
@@ -25,13 +26,62 @@ describe("public deployment configuration", () => {
     });
     it("validates service mode independently of workspace overrides and preserves single-tenant defaults", () => {
         expect(readDeployment({}).serviceMode).toBe("singleTenant");
-        expect(readDeployment({ EXPRESS_ADDON_SERVICE_MODE: "multiTenant" })).toEqual({ ...defaults, serviceMode: "multiTenant" });
+        expect(readDeployment({ EXPRESS_ADDON_SERVICE_MODE: "multiTenant" })).toEqual({
+            ...defaults, serviceMode: "multiTenant", workfrontHost: ""
+        });
         expect(readDeployment(environment, { EXPRESS_ADDON_SERVICE_MODE: "multiTenant" }).proxyBaseUrl)
             .toBe(environment.EXPRESS_ADDON_PROXY_BASE_URL.replace(/\/$/, ""));
         expect(readDeployment({ ...environment, EXPRESS_ADDON_SERVICE_MODE: "multiTenant" },
             { EXPRESS_ADDON_SERVICE_MODE: "singleTenant" }).serviceMode).toBe("singleTenant");
         for (const mode of ["", "multitenant", "false"]) {
             expect(() => readDeployment({ EXPRESS_ADDON_SERVICE_MODE: mode })).toThrow("singleTenant or multiTenant");
+        }
+    });
+    it.each([undefined, "", "   "])("requires a fixed hostname only in singleTenant mode (%j)", host => {
+        const workspace = { ...environment, EXPRESS_ADDON_WORKFRONT_HOST: host };
+        expect(() => readDeployment({ ...workspace, EXPRESS_ADDON_SERVICE_MODE: "singleTenant" }))
+            .toThrow("EXPRESS_ADDON_WORKFRONT_HOST is required");
+        const publisher = readDeployment({ ...workspace, EXPRESS_ADDON_SERVICE_MODE: "multiTenant" });
+        expect(publisher.workfrontHost).toBe("");
+        expect(publisher.sessionStorageKey).toBe(readDeployment({
+            ...environment, EXPRESS_ADDON_SERVICE_MODE: "multiTenant"
+        }).sessionStorageKey);
+        expect(readDeployment(environment, { ...workspace, EXPRESS_ADDON_SERVICE_MODE: "multiTenant" }))
+            .toEqual(publisher);
+    });
+    it("still rejects invalid optional hostnames and incomplete multi-tenant workspaces", () => {
+        for (const serviceMode of ["singleTenant", "multiTenant"]) {
+            expect(() => readDeployment({ ...environment, EXPRESS_ADDON_SERVICE_MODE: serviceMode,
+                EXPRESS_ADDON_WORKFRONT_HOST: "https://synthetic.my.workfront.adobe.com/path" }))
+                .toThrow("Workfront hostname");
+        }
+        for (const name of [
+            "EXPRESS_ADDON_PROXY_BASE_URL", "EXPRESS_ADDON_OAUTH_SPA_CLIENT_ID",
+            "EXPRESS_ADDON_OAUTH_WEB_CLIENT_ID", "EXPRESS_ADDON_IMS_ORG_ID"
+        ]) {
+            expect(() => readDeployment({ ...environment, EXPRESS_ADDON_SERVICE_MODE: "multiTenant",
+                EXPRESS_ADDON_WORKFRONT_HOST: undefined, [name]: undefined })).toThrow(`${name} is required`);
+        }
+    });
+    it.each(["singleTenant", "multiTenant"])("enforces mode-specific host requirements in webpack (%s)", serviceMode => {
+        const result = spawnSync(process.execPath, ["-e", `
+            const config = require("./webpack.config");
+            const plugin = config.plugins.find(plugin => plugin.definitions?.__ADDON_DEPLOYMENT__);
+            console.log(plugin.definitions.__ADDON_DEPLOYMENT__);
+        `], {
+            cwd: new URL("..", import.meta.url),
+            env: { ...process.env, ...environment, EXPRESS_ADDON_SERVICE_MODE: serviceMode,
+                EXPRESS_ADDON_WORKFRONT_HOST: "", EXPRESS_ADDON_DEVTOOLS: "false" },
+            encoding: "utf8"
+        });
+        expect(result.error).toBeUndefined();
+        if (serviceMode === "singleTenant") {
+            expect(result.status).not.toBe(0);
+            expect(result.stderr).toContain("EXPRESS_ADDON_WORKFRONT_HOST");
+        } else {
+            expect(result.stderr).toBe("");
+            expect(result.status).toBe(0);
+            expect(JSON.parse(result.stdout)).toMatchObject({ serviceMode, workfrontHost: "" });
         }
     });
     it("rejects partial workspace overrides and unsafe destinations rather than mixing workspace credentials", () => {

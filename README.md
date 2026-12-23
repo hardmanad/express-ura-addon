@@ -156,21 +156,21 @@ If you do not use nvm, install Node.js 24 LTS separately and omit the two nvm
 commands. Run all remaining commands from the repository root.
 
 Edit the new `.env` using [.env.example](.env.example) as a reference. For your
-own workspace, uncomment and replace **all five public workspace values**:
+own workspace, uncomment and replace **all four common public workspace values**:
 
 ```dotenv
 EXPRESS_ADDON_PROXY_BASE_URL=https://your-namespace.adobeioruntime.net/api/v1/web/expressuraproxy
 EXPRESS_ADDON_OAUTH_SPA_CLIENT_ID=your-public-spa-client-id
 EXPRESS_ADDON_OAUTH_WEB_CLIENT_ID=your-public-web-client-id
 EXPRESS_ADDON_IMS_ORG_ID=your-publisher-ims-organization
-EXPRESS_ADDON_WORKFRONT_HOST=company.my.workfront.adobe.com
 EXPRESS_ADDON_SERVICE_MODE=multiTenant
 EXPRESS_ADDON_DEVTOOLS=false
 ```
 
 **These are placeholders, not working credentials.** Use the values from the
 selected backend workspace. Choose `singleTenant` instead if that is your
-backend mode.
+backend mode, and also set `EXPRESS_ADDON_WORKFRONT_HOST=company.my.workfront.adobe.com`
+to its fixed Workfront hostname.
 
 | Setting | What to enter |
 | --- | --- |
@@ -178,7 +178,7 @@ backend mode.
 | `EXPRESS_ADDON_OAUTH_SPA_CLIENT_ID` | Public SPA client ID |
 | `EXPRESS_ADDON_OAUTH_WEB_CLIENT_ID` | Public Web App client ID, not its secret |
 | `EXPRESS_ADDON_IMS_ORG_ID` | Deployment organization ID, ending in `@AdobeOrg`; fixed customer org for self-hosted |
-| `EXPRESS_ADDON_WORKFRONT_HOST` | Workfront hostname only, without `https://` or a path; required in the five-value group even for multi-tenant builds |
+| `EXPRESS_ADDON_WORKFRONT_HOST` | Required only for `singleTenant`: fixed Workfront hostname, without `https://`, a port, or a path. Omit for `multiTenant`; customer destinations come from registered connections |
 | `EXPRESS_ADDON_SERVICE_MODE` | Exactly `singleTenant` or `multiTenant`; explicitly required for builds |
 | `EXPRESS_ADDON_DEVTOOLS` | Exactly `true` or `false`; defaults to `true`. `false` removes developer tools and disables source maps |
 
@@ -188,9 +188,11 @@ Important configuration behavior:
 - Builds reject missing workspace values. The checked-in
   [deployment.defaults.json](src/deployment.defaults.json) contains nonworking
   example values for tests, not a maintainer or customer deployment fallback.
-- Set all five workspace values together. Partial or invalid values fail the
-  build. If any of those five are exported in your shell, the shell must supply
-  the entire group; it does not fill gaps from `.env`.
+- Set all four common workspace values together, plus the hostname for
+  `singleTenant`. Partial or invalid values fail the build; an optional hostname
+  supplied for `multiTenant` must still be valid. If any workspace value is
+  exported in your shell, the shell must supply the entire mode-required group;
+  it does not fill gaps from `.env`.
 - Service mode is a deployment profile, not a live toggle. Select a separate App
   Builder workspace for another profile. Initialized mode/host/org/namespace
   changes are rejected. Developer-tools settings do not re-enable manual-token sign-in.
@@ -284,8 +286,7 @@ reconciliation; it does not automatically retry OAuth or subscription creation.
 
 ### Single-tenant deployment
 
-This profile supports **fresh installations only**, not an in-place upgrade of
-legacy JSON-tracking deployments. Use a new App Builder workspace with the
+Configure an App Builder workspace with the
 fixed `WORKFRONT_HOST`, `IMS_ORG_ID`, Database configuration and matching public
 frontend settings. No customer enters a subdomain or grants publisher connection permission.
 
@@ -310,11 +311,10 @@ Workfront, or approval access.
 
 Both profiles share the Database workflow engine: intents, groups, operation
 claims, document locks, events and deletion evidence are independently tracked.
-Files still stores staged binaries, routing/registry configuration and encrypted
+Files stores staged binaries, routing/registry configuration and encrypted
 OAuth sessions. Database tracking does not remove live upload quotas, per-group
 limits or Express document-metadata quotas. Both profiles require verified
-Database tracking; the backend no longer supports legacy Files-backed tenant
-tracking or migration commands. Existing tenants must already be migrated.
+Database tracking.
 
 For self-hosted removal, a Workfront administrator prepares uninstall by removing
 only this installation's managed subscriptions. The cleanup action preserves
@@ -468,14 +468,14 @@ Previous-connection document cards offer **Forget previous document link** with
 explicit confirmation. This removes that document's old links from shared Express
 metadata for all collaborators, not its Workfront documents or approvals. Current
 and other document links are preserved. Affected multi-document bundles lose their
-recovery snapshots rather than becoming partially reconnectable; ambiguous legacy
+recovery snapshots rather than becoming partially reconnectable; ambiguous
 recovery markers are cleared only when no links to that old connection remain.
 
 After tenant deletion and re-registration, previous associations are not
 automatically reassigned. Where a complete recovery snapshot exists, use
 **Review and reconnect bundle**, verify the source-page mappings, and confirm
 **Reconnect entire bundle**. All members must pass verification. This restores
-tracking without uploading files or creating approvals. Older/incomplete
+tracking without uploading files or creating approvals. Incomplete
 snapshots, missing receipts, changed versions, or inaccessible members block
 recovery rather than guessing.
 
@@ -501,7 +501,7 @@ releases the old connection.
 
 | Symptom | What to check |
 | --- | --- |
-| Build rejects deployment variables | Replace all five placeholders; remove partial shell overrides. Check exact service-mode/developer-tools values. |
+| Build rejects deployment variables | Replace all four common placeholders and set the hostname for `singleTenant`; remove partial shell overrides. Check exact service-mode/developer-tools values. |
 | Express cannot reach localhost | Keep `npm start` running, complete certificate trust, enable Add-on Development, and allow browser local-network access. |
 | Panel appears outside Express but does not work | Load it through Express's local add-on connection; the host SDK is not available standalone. |
 | Wrong connection screen or backend rejects the mode | Match frontend `EXPRESS_ADDON_SERVICE_MODE` to backend `SERVICE_MODE`, redeploy/restart as appropriate, then refresh Express. |
