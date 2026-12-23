@@ -1,6 +1,11 @@
 # Workfront Approvals - Release notes
 
-## Unreleased - Unified deployment profiles
+## 1.1.0 - Unified single-tenant and multi-tenant service modes
+
+- Consolidate single-tenant and multi-tenant service modes into one code base.
+  Select the frontend mode with `EXPRESS_ADDON_SERVICE_MODE` and match the
+  backend's `SERVICE_MODE`; separate mode-specific source branches are no longer
+  required.
 
 - Remove legacy Files-backed tenant tracking and migration support from the
   matching backend. Both profiles require Database authority; existing migrated
@@ -20,6 +25,13 @@
 
 Requires the matching unified backend. No live deployment or public publication
 is performed by building this frontend.
+
+Packaged on December 22, 2026, as
+[workfront-approvals-1.1.0-multi-tenant-20261222T234630Z.zip](builds/workfront-approvals-1.1.0-multi-tenant-20261222T234630Z.zip).
+This multi-tenant build uses the current Production backend configuration with
+developer tools and source maps disabled. The shared source also supports
+single-tenant builds with matching frontend and backend configuration; this ZIP
+contains only the configured multi-tenant add-on, not the backend.
 
 ## 1.0.2 - Private link version
 
